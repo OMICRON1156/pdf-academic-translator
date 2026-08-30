@@ -27,6 +27,7 @@ KEEP_LABELS = {
     'toc',
     'table_of_contents',
     'contents',
+    'content',
     # 图标题
     'figure_caption',
     'image_caption',
@@ -101,8 +102,10 @@ def clean_page(page, page_index, page_size):
         if not text:
             dropped['empty'] = dropped.get('empty', 0) + 1
             continue
+        # 个别块可能没有 block_id（实测页码/页眉/页脚类），保留块缺失时本地生成
+        # 页内唯一编号，避免多个块共用一个 key 导致译文互相覆盖
         blocks.append({
-            'id': blk.get('block_id'),
+            'id': blk.get('block_id') if blk.get('block_id') is not None else f'auto_{len(blocks)}',
             'label': label,
             'order': blk.get('block_order'),
             'bbox': blk.get('block_bbox'),
@@ -146,7 +149,8 @@ def main():
     blank_pages = []
     unnumbered_pages = []
     for idx, page in enumerate(data):
-        size = pdf_sizes[idx] if pdf_sizes else fallback_size
+        # 页数不一致时按警告继续：JSON 页数超出 PDF 的部分回退默认尺寸，不越界崩溃
+        size = pdf_sizes[idx] if pdf_sizes and idx < len(pdf_sizes) else fallback_size
         cleaned, consumed, dropped = clean_page(page, idx, size)
         pages.append(cleaned)
         consumed_total += consumed

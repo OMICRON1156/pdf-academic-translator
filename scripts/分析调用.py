@@ -1,6 +1,6 @@
 # 分析调用工具
 # 输入：标题候选清单、分析正文、API 配置
-# 输出：章节结构（JSON/Markdown）、术语表（JSON/Markdown）、源语言
+# 输出：章节结构（JSON/Markdown）、术语表（JSON/Markdown）
 
 import argparse
 import json
@@ -78,11 +78,39 @@ def extract_json(text):
     return json.loads(s[start:end + 1])
 
 
+def extract_term_pairs(text):
+    """从（可能被截断的）响应中提取完整词条，按原文去重（保留首次出现）。"""
+    terms = []
+    seen = set()
+    # 逐段尝试解析扁平 JSON 对象，支持值中含转义引号的情况
+    for candidate in re.findall(r'\{[^{}]*\}', text or ''):
+        try:
+            obj = json.loads(candidate)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        src = (obj.get('source') or '').strip()
+        tgt = (obj.get('target') or '').strip()
+        if not src or not tgt or src in seen:
+            continue
+        seen.add(src)
+        terms.append({'source': src, 'target': tgt})
+    return terms
+
+
 def range_suffix(candidates_path):
     """从标题候选文件名提取页码范围后缀，如 85_94；全书分析返回空串。"""
     name = os.path.basename(candidates_path)
     m = re.search(r'_(\d+_\d+)\.txt$', name)
     return m.group(1) if m else ''
+
+
+def book_base(candidates_path):
+    """从标题候选文件名提取书名前缀，如 red_spears_标题候选_all.txt -> red_spears。"""
+    name = os.path.basename(candidates_path)
+    m = re.match(r'^(.*)_标题候选_(?:\d+_\d+|all)\.txt$', name)
+    return m.group(1) if m else 'book'
 
 
 def save(path, text):
@@ -91,7 +119,7 @@ def save(path, text):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='分析调用：章节结构、梗概、术语表与源语言')
+    parser = argparse.ArgumentParser(description='分析调用：章节结构、梗概与术语表')
     parser.add_argument('--candidates', required=True, help='标题候选清单文件')
     parser.add_argument('--full-text', required=True, help='分析正文文件')
     parser.add_argument('--api-base', required=True, help='API 地址')
@@ -114,6 +142,7 @@ def main():
     }
     os.makedirs(args.outdir, exist_ok=True)
     suffix = range_suffix(args.candidates)
+    base = book_base(args.candidates)
     tag = f'_{suffix}' if suffix else ''
 
     if args.step in ('all', 'chapters'):
@@ -125,47 +154,61 @@ def main():
         parsed1 = extract_json(resp1['text'])
         log(f'章节分析完成，token：{resp1["tokens"]}')
 
-        save(os.path.join(args.outdir, f'章节结构{tag}.json'), json.dumps(parsed1, ensure_ascii=False, indent=2))
-        md_lines = ['# 章节结构', f"源语言：{parsed1.get('source_language', '未知')}", '']
+        save(os.path.join(args.outdir, f'{base}_章节结构{tag}.json'), json.dumps(parsed1, ensure_ascii=False, indent=2))
+        md_lines = ['# 章节结构', '']
         for i, ch in enumerate(parsed1.get('chapters', []), 1):
             md_lines.append(f"## {i}. {ch.get('title', '')}（起始页码 {ch.get('start_page', '')}）")
             md_lines.append('')
             md_lines.append(ch.get('summary', ''))
             md_lines.append('')
-        save(os.path.join(args.outdir, f'章节结构{tag}.md'), '\n'.join(md_lines))
-        print('章节结构：', os.path.join(args.outdir, f'章节结构{tag}.json'))
+        save(os.path.join(args.outdir, f'{base}_章节结构{tag}.md'), '\n'.join(md_lines))
+        print('章节结构：', os.path.join(args.outdir, f'{base}_章节结构{tag}.json'))
 
     if args.step in ('all', 'glossary'):
         log('开始第二次分析调用（术语表）')
         prompt2 = fill_prompt('分析_术语表.txt', full_text=full_text)
+        glossary_cfg = dict(cfg)
+        glossary_cfg['max_tokens'] = 8192  # 术语表输出上限 8192，避免模型超长重复循环；截断由本地提取去重兜底
         parsed2 = None
+        last_raw = ''
         for attempt in (1, 2):
-            resp2 = call_chat(cfg, prompt2)
+            resp2 = call_chat(glossary_cfg, prompt2)
             if not resp2['ok']:
                 raise SystemExit(f'术语表分析失败：{resp2["error"]}')
+            last_raw = resp2['text']
             try:
                 parsed2 = extract_json(resp2['text'])
                 break
             except ValueError as e:
                 log(f'术语表结果解析失败（第 {attempt} 次）：{e}')
-                save(os.path.join(args.outdir, f'术语表_raw_{attempt}.txt'), resp2['text'])
+                save(os.path.join(args.outdir, f'{base}_术语表_raw_{attempt}.txt'), resp2['text'])
                 if attempt == 1:
-                    prompt2 += '\n\n上次输出不是合法 JSON，请只输出 JSON。'
+                    prompt2 += '\n\n上次输出不是合法 JSON，请只输出 JSON；术语数量不得超过 250 条，宁缺毋滥，不要超出上限。'
         if parsed2 is None:
-            raise SystemExit('术语表调用两次均未返回合法 JSON，原始响应已保存')
+            log('术语表两次调用均未返回完整 JSON，改用本地修复：从原始响应提取完整词条并去重')
+            parsed2 = {'terms': extract_term_pairs(last_raw)}
         log(f'术语表分析完成，token：{resp2["tokens"]}')
 
-        save(os.path.join(args.outdir, f'术语表{tag}.json'), json.dumps(parsed2, ensure_ascii=False, indent=2))
         terms = parsed2.get('terms', [])
-        if len(terms) > 150:
-            log(f'术语表超出 150 条上限（实际 {len(terms)}），已截断保留前 150 条')
-            terms = terms[:150]
+        seen = set()
+        deduped = []
+        for t in terms:
+            src = (t.get('source') or '').strip()
+            tgt = (t.get('target') or '').strip()
+            if src and tgt and src not in seen:
+                seen.add(src)
+                deduped.append({'source': src, 'target': tgt})
+        terms = deduped
+        if len(terms) > 250:
+            log(f'术语表超出 250 条上限（实际 {len(terms)}），已截断保留前 250 条')
+            terms = terms[:250]
             parsed2['terms'] = terms
+        save(os.path.join(args.outdir, f'{base}_术语表{tag}.json'), json.dumps(parsed2, ensure_ascii=False, indent=2))
         md_lines = ['# 术语表', '', '| 原文 | 建议译文 |', '| --- | --- |']
         for term in terms:
             md_lines.append(f"| {term.get('source', '')} | {term.get('target', '')} |")
-        save(os.path.join(args.outdir, f'术语表{tag}.md'), '\n'.join(md_lines))
-        print('术语表：', os.path.join(args.outdir, f'术语表{tag}.json'))
+        save(os.path.join(args.outdir, f'{base}_术语表{tag}.md'), '\n'.join(md_lines))
+        print('术语表：', os.path.join(args.outdir, f'{base}_术语表{tag}.json'))
 
 
 if __name__ == '__main__':

@@ -11,12 +11,14 @@
 # - 脚注 8pt 置页底，正文优先，可延伸到页面边缘；
 # - 目录/摘要/参考文献 9.5pt，图表题/表格标题 8pt，均按普通段落排入文本流；
 # - 内容超出版心先允许突破到页面边缘，整页放不下则压缩字号（正文最低 9pt）；
+#   压缩按“一个字号”（1.5pt）逐级缩小，直到下限，下限仍装不下才记录截断；
 # - 跨页段落续接片段不缩进、不留段间距（依据翻译结果里的 units 关系）。
 
 import argparse
 import json
 import math
 import os
+import re
 import sys
 import time
 
@@ -41,8 +43,14 @@ LINE_SCALE = 1.5          # 正文行距倍数
 NOTE_LINE_SCALE = 1.2     # 脚注行距倍数
 PARA_SPACING = 0.2        # 段落间距（段前+段后合计，按行距的倍数）
 MIN_BODY_SIZE = 9.0       # 溢出压缩时正文最小字号
+DENSE_BLOCK_THRESHOLD = 25  # 每页块数达到该值视为密集页（字符表、索引等）
+COMPACT_LINE_SCALE = 1.15   # 密集页行距倍数
+DENSE_MIN_SIZE = 8.0        # 密集页压缩字号下限
 NOTE_PAD = 12.0           # 脚注区底部再留出的页码字形空间
 FILL_RATIO = 1.0          # 字号选择时基准页内容占版心的目标比例
+TAIL_FRACTION = 0.15      # 尾部 15% 页面允许降字号，全局字号以 85% 分位页为基准
+SUP_SCALE = 0.65          # 注释引用上标字号 = 所在行字号的 65%
+SUP_RAISE = 0.35          # 注释引用上标基线抬高 = 所在行字号的 35%
 REF_SIZE = 8.0            # 参考文献固定字号（不随正文字号缩放）
 REF_LABELS = {'reference_content', 'references'}
 MISC_LABELS = {'abstract', 'toc', 'table_of_contents', 'contents'}
@@ -89,71 +97,144 @@ def style_for(label, body_size):
     return {'size': body_size, 'heavy': False, 'indent': True, 'before': PARA_SPACING / 2, 'after': PARA_SPACING / 2}
 
 
+SUP_RE = re.compile(r'\$?\^\{([^}]*)\}\$?')
+
+
 def wrap_text(text, font, fontsize, width):
     """按宽度换行，并做中文避头尾处理：行首禁则标点回溯到上一行，
-    行尾禁则标点移到下一行，破折号、省略号作为整体不拆开。"""
+    行尾禁则标点移到下一行，破折号、省略号作为整体不拆开。
+    含 $^{...}$ 注释引用标记时按单元换行，标记整体不可拆，绘制时由 draw_entries 渲染为上标。"""
     # 把“——”与“……”视为整体，用私有占位符参与换行
     placeholder = {'\uE000': '——', '\uE001': '……'}
-    text = text.replace('——', '\uE000').replace('……', '\uE001')
+    if not SUP_RE.search(text):
+        # 无上标标记的常规路径，行为与原先完全一致
+        text = text.replace('——', '\uE000').replace('……', '\uE001')
 
-    def ch_w(ch):
+        def ch_w(ch):
+            if ch in placeholder:
+                return font.text_length(placeholder[ch], fontsize)
+            return font.text_length(ch, fontsize)
+
+        lines = []
+        cur = ''
+        cur_w = 0.0
+        last_space = -1
+        for ch in text:
+            w = ch_w(ch)
+            if cur and cur_w + w > width:
+                if last_space > 0:
+                    # 优先在空格处断行，避免拆开西文单词
+                    lines.append(cur[:last_space])
+                    cur = cur[last_space + 1:]
+                    cur_w = font.text_length(cur, fontsize) if cur else 0.0
+                    last_space = -1
+                    if ch == ' ':
+                        continue
+                else:
+                    # 行尾禁则：行尾是左括号、左引号时移到下一行行首
+                    nxt_prefix = ''
+                    if cur and cur[-1] in TAIL_FORBIDDEN:
+                        nxt_prefix = cur[-1]
+                        cur = cur[:-1]
+                    # 行首禁则：本行下一字符是禁则标点时挤到上一行行尾
+                    if cur and ch in HEAD_FORBIDDEN:
+                        cur += ch
+                        ch = ''
+                    lines.append(cur)
+                    cur = nxt_prefix
+                    cur_w = font.text_length(cur, fontsize) if cur else 0.0
+                    last_space = -1
+                    if not ch:
+                        continue
+            cur += ch
+            cur_w += w
+        if cur:
+            lines.append(cur)
+        return [line.replace('\uE000', '——').replace('\uE001', '……') for line in lines]
+
+    # 含上标标记：先做占位符替换，再按单元（普通字符 / 上标整体）换行
+    text = text.replace('——', '\uE000').replace('……', '\uE001')
+    units = []
+    pos = 0
+    for m in SUP_RE.finditer(text):
+        for ch in text[pos:m.start()]:
+            units.append(('t', ch))
+        units.append(('s', m.group(1)))
+        pos = m.end()
+    for ch in text[pos:]:
+        units.append(('t', ch))
+
+    def u_w(u):
+        if u[0] == 's':
+            # 换行测量按标记原样宽度（$^{44}$），与未处理标记时完全一致，
+            # 避免上标变窄改变全书排版与全局字号；绘制时才渲染为窄上标
+            return font.text_length('$^{' + u[1] + '}$', fontsize)
+        ch = u[1]
         if ch in placeholder:
             return font.text_length(placeholder[ch], fontsize)
         return font.text_length(ch, fontsize)
 
+    def w_of(seq):
+        return sum(u_w(u) for u in seq)
+
     lines = []
-    cur = ''
+    cur = []
     cur_w = 0.0
     last_space = -1
-    for ch in text:
-        w = ch_w(ch)
+    for u in units:
+        w = u_w(u)
         if cur and cur_w + w > width:
             if last_space > 0:
-                # 优先在空格处断行，避免拆开西文单词
                 lines.append(cur[:last_space])
                 cur = cur[last_space + 1:]
-                cur_w = font.text_length(cur, fontsize) if cur else 0.0
+                cur_w = w_of(cur)
                 last_space = -1
-                if ch == ' ':
+                if u[0] == 't' and u[1] == ' ':
                     continue
             else:
-                # 行尾禁则：行尾是左括号、左引号时移到下一行行首
-                nxt_prefix = ''
-                if cur and cur[-1] in TAIL_FORBIDDEN:
-                    nxt_prefix = cur[-1]
+                nxt_prefix = []
+                if cur and cur[-1][0] == 't' and cur[-1][1] in TAIL_FORBIDDEN:
+                    nxt_prefix = [cur[-1]]
                     cur = cur[:-1]
-                # 行首禁则：本行下一字符是禁则标点时挤到上一行行尾
-                if cur and ch in HEAD_FORBIDDEN:
-                    cur += ch
-                    ch = ''
+                if cur and u[0] == 't' and u[1] in HEAD_FORBIDDEN:
+                    cur.append(u)
+                    u = None
                 lines.append(cur)
                 cur = nxt_prefix
-                cur_w = font.text_length(cur, fontsize) if cur else 0.0
+                cur_w = w_of(cur)
                 last_space = -1
-                if not ch:
+                if u is None:
                     continue
-        cur += ch
+        cur.append(u)
         cur_w += w
     if cur:
         lines.append(cur)
-    return [line.replace('\uE000', '——').replace('\uE001', '……') for line in lines]
+    return [
+        [('t', u[1].replace('\uE000', '——').replace('\uE001', '……')) if u[0] == 't' else u for u in line]
+        for line in lines
+    ]
 
 
 def build_page_items(page, blocks, continuation_keys, body_size):
     """按阅读顺序构建本页排版条目；脚注单独收集。"""
     main = []
     notes = []
+    dense = len(page['blocks']) >= DENSE_BLOCK_THRESHOLD
     for blk in page['blocks']:
         key = block_key(page['page_index'], blk['id'])
         label = blk['label']
         text = (blocks.get(key) or '【缺译文】').strip().replace('\n', ' ')
         style = style_for(label, body_size)
+        if dense and label == 'text':
+            # 密集页（字符表、索引等）的普通条目紧凑排列：不缩进、无段距
+            style = dict(style, indent=False, before=0.0, after=0.0)
         item = {
             'key': key,
             'label': label,
             'text': text,
             'style': style,
             'continuation': key in continuation_keys and label == 'text',
+            'compact': dense,
         }
         if label == 'footnote':
             notes.append(item)
@@ -172,13 +253,13 @@ def page_text_height(page, blocks, continuation_keys, fonts, left, top, width, p
 
 
 def choose_body_size(pages, blocks, continuation_keys, fonts, left, top, bottom, width, page_h):
-    """统计各页文本量，取 95% 分位基准页，搜索能充实版心的最大正文字号。"""
+    """统计各页文本量，取 85% 分位基准页，搜索能充实版心的最大正文字号。"""
     heights = []
     for i, page in enumerate(pages):
         h, _ = page_text_height(page, blocks, continuation_keys, fonts, left, top, width, page_h, BODY_SIZE)
         heights.append((h, i))
     heights.sort(reverse=True)
-    rank = max(1, math.ceil(len(heights) * 0.05))
+    rank = max(1, math.ceil(len(heights) * TAIL_FRACTION))
     base_h, base_idx = heights[rank - 1]
     avail = (page_h - top - bottom) * FILL_RATIO
     chosen = BODY_SIZE
@@ -214,7 +295,7 @@ def measure_main(page_items, fonts, top, width, page_h, scale, body_size):
             text = '\u3000\u3000' + text
         font = pymupdf.Font(fontfile=fontfile)
         lines = wrap_text(text, font, size, width)
-        step = size * LINE_SCALE
+        step = size * (COMPACT_LINE_SCALE if item.get('compact') else LINE_SCALE)
         baselines = []
         for line in lines:
             y += step
@@ -234,7 +315,8 @@ def measure_notes(notes, fonts, width, page_h, y_main, scale, body_size):
     """测量脚注区：正文优先，脚注从页底向上排，必要时下移并允许延伸。"""
     if not notes:
         return [], False
-    note_size = NOTE_SIZE * scale
+    # 脚注比正文小 1 个字号，与 style_for 中 footnote 的尺寸一致，随正文字号缩放
+    note_size = (body_size - STEP_SIZE) * scale
     step = note_size * NOTE_LINE_SCALE
     font = pymupdf.Font(fontfile=fonts['SourceHanSerifSC-Regular'])
     note_lines = []
@@ -269,8 +351,32 @@ def measure_notes(notes, fonts, width, page_h, y_main, scale, body_size):
 def draw_entries(pdf_page, left, entries):
     for e in entries:
         for y, line in e['lines']:
-            pdf_page.insert_text((left, y), line, fontsize=e['size'],
-                                 fontname=e['fontname'], fontfile=e['fontfile'])
+            if isinstance(line, str):
+                pdf_page.insert_text((left, y), line, fontsize=e['size'],
+                                     fontname=e['fontname'], fontfile=e['fontfile'])
+                continue
+            # 含上标标记的行：普通文本按原字号绘制，标记用 65% 字号并抬高基线
+            font = pymupdf.Font(fontfile=e['fontfile'])
+            x = left
+            buf = []
+            for u in line:
+                if u[0] == 't':
+                    buf.append(u[1])
+                    continue
+                if buf:
+                    s = ''.join(buf)
+                    pdf_page.insert_text((x, y), s, fontsize=e['size'],
+                                         fontname=e['fontname'], fontfile=e['fontfile'])
+                    x += font.text_length(s, e['size'])
+                    buf = []
+                sup_size = e['size'] * SUP_SCALE
+                pdf_page.insert_text((x, y - e['size'] * SUP_RAISE), u[1], fontsize=sup_size,
+                                     fontname=e['fontname'], fontfile=e['fontfile'])
+                x += font.text_length(u[1], sup_size)
+            if buf:
+                s = ''.join(buf)
+                pdf_page.insert_text((x, y), s, fontsize=e['size'],
+                                     fontname=e['fontname'], fontfile=e['fontfile'])
 
 
 def main():
@@ -280,7 +386,6 @@ def main():
     parser.add_argument('--fonts-dir', default=DEFAULT_FONTS_DIR, help='完整 OTF 字体目录')
     parser.add_argument('--range', help='页码范围，如 85-94（PDF 文件页码，1 起）；不填则全部页面')
     parser.add_argument('--output', help='输出 PDF 路径')
-    parser.add_argument('--preview', type=int, default=0, help='渲染前 N 页预览图，默认 0 不渲染')
     args = parser.parse_args()
 
     cleaned = load_json(args.cleaned)
@@ -326,14 +431,14 @@ def main():
 
     body_size, base_page, base_h = choose_body_size(
         pages, blocks, continuation_keys, fonts, left, top, bottom, width, page_h)
-    log(f'全书正文字号：{body_size}pt（95% 分位基准页第 {base_page} 页，文本量 {base_h}pt，'
+    log(f'全书正文字号：{body_size}pt（{round((1 - TAIL_FRACTION) * 100)}% 分位基准页第 {base_page} 页，文本量 {base_h}pt，'
         f'版心高 {page_h - top - bottom}pt，目标占比 {FILL_RATIO}）')
 
     doc = pymupdf.open()
     missing = 0
     truncated_pages = []
-    shrink = MIN_BODY_SIZE / body_size
     for page in pages:
+        dense = len(page['blocks']) >= DENSE_BLOCK_THRESHOLD
         pdf_page = doc.new_page(width=page['size_pt'][0], height=page['size_pt'][1])
         main_items, notes = build_page_items(page, blocks, continuation_keys, body_size)
         missing += sum(1 for it in main_items + notes if it['text'] == '【缺译文】')
@@ -342,30 +447,37 @@ def main():
         printed = page.get('printed_page')
         page_num_text = printed or (str(page_no) if (page['blocks'] or printed) else '')
 
+        # 装不下基准字号时按 1.5pt 一档逐级缩小，直到下限；
+        # 下限仍装不下才按下限绘制并记录截断
+        floor_size = DENSE_MIN_SIZE if dense else MIN_BODY_SIZE
+        scales = [1.0]
+        step_size = body_size - STEP_SIZE
+        while step_size >= floor_size - 1e-9:
+            scales.append(step_size / body_size)
+            step_size -= STEP_SIZE
+        if abs(scales[-1] - floor_size / body_size) > 1e-9:
+            scales.append(floor_size / body_size)
+
         laid = False
-        for s in (1.0, shrink):
+        used_scale = 1.0
+        for s in scales:
             main_entries, y_main, main_trunc = measure_main(main_items, fonts, top, width, page_h, s, body_size)
             note_entries, note_trunc = measure_notes(notes, fonts, width, page_h, y_main, s, body_size)
-            if main_trunc and s < 1.0:
+            if not main_trunc:
                 laid = True
-                truncated_pages.append(page_no)
-                log(f'警告：第 {page_no} 页压缩字号后仍超出页面，已截断')
+                used_scale = s
                 draw_entries(pdf_page, left, main_entries)
                 draw_entries(pdf_page, left, note_entries)
+                if note_trunc:
+                    log(f'警告：第 {page_no} 页脚注超出页面，已截断')
                 break
-            if main_trunc:
-                continue  # 换压缩字号重排整页
-            laid = True
-            draw_entries(pdf_page, left, main_entries)
-            draw_entries(pdf_page, left, note_entries)
-            if note_trunc:
-                log(f'警告：第 {page_no} 页脚注超出页面，已截断')
-            break
         if not laid:
-            main_entries, y_main, _ = measure_main(main_items, fonts, top, width, page_h, shrink, body_size)
-            note_entries, _ = measure_notes(notes, fonts, width, page_h, y_main, shrink, body_size)
+            truncated_pages.append(page_no)
+            log(f'警告：第 {page_no} 页字号降至下限 {floor_size}pt 后仍超出页面，已截断')
             draw_entries(pdf_page, left, main_entries)
             draw_entries(pdf_page, left, note_entries)
+        elif used_scale < 1.0 - 1e-9:
+            log(f'第 {page_no} 页内容超出页面，字号降至 {round(body_size * used_scale, 1)}pt 排布')
 
         if page_num_text:
             font = pymupdf.Font(fontfile=fonts['SourceHanSerifSC-Regular'])
@@ -383,17 +495,6 @@ def main():
     doc.close()
     log(f'排版完成：{out}，页数 {len(pages)}，缺译文 {missing} 块，'
         f'截断页 {truncated_pages}，文件 {os.path.getsize(out)} 字节')
-
-    if args.preview > 0:
-        preview_dir = os.path.join(PDF_DIR, '预览', source)
-        os.makedirs(preview_dir, exist_ok=True)
-        check = pymupdf.open(out)
-        for i in range(min(args.preview, len(check))):
-            pix = check[i].get_pixmap(dpi=150)
-            path = os.path.join(preview_dir, f'p{i + 1:03d}.png')
-            pix.save(path)
-        check.close()
-        log(f'预览图已生成：{preview_dir}')
 
 
 if __name__ == '__main__':

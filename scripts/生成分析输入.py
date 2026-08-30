@@ -11,7 +11,9 @@ TEXT_LABELS = {'text'}
 
 
 def page_marker(page):
-    return page.get('printed_page') or str(page['page_index'] + 1)
+    # 分析输入统一用 PDF 物理页码（1 起）作标记，使章节 start_page
+    # 与后续生成EPUB.py 的物理页码换算直接对应，不依赖印刷页码
+    return str(page['page_index'] + 1)
 
 
 def select_pages(pages, page_range):

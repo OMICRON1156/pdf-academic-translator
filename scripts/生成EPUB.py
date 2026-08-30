@@ -6,12 +6,14 @@ import argparse
 import html
 import json
 import os
+import re
 import uuid
 
 from ebooklib import epub
 
 WORKSPACE = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 EPUB_DIR = os.path.join(WORKSPACE, 'output', 'epub')
+SUP_RE = re.compile(r'\$?\^\{([^}]*)\}\$?')
 
 
 def load_json(path):
@@ -45,27 +47,29 @@ def collect_items(pages, blocks):
 def build_chapters_with_file(items, pages, chapters_path):
     data = load_json(chapters_path)
     chs = data.get('chapters', [])
-    bounds = []
-    for ch in chs:
+    valid = []
+    for i, ch in enumerate(chs):
         sp = str(ch.get('start_page'))
-        idx = next((pg['page_index'] for pg in pages if str(pg.get('printed_page')) == sp), None)
-        if idx is None:
-            try:
-                idx = int(sp) - 1
-            except Exception:
-                idx = None
-        bounds.append((idx, ch.get('title', '')))
-    bounds = [(idx, title) for idx, title in bounds if idx is not None]
-    if not bounds:
+        # start_page 以 PDF 文件页码（1 起）为准，直接换算 page_index；
+        # 转换失败时才回退到印刷页码匹配。
+        try:
+            idx = int(sp) - 1
+        except Exception:
+            idx = next((pg['page_index'] for pg in pages if str(pg.get('printed_page')) == sp), None)
+        if idx is not None:
+            # 保留原始章节序号，个别章节无法映射时跳过而不影响后续章节的标题对应
+            valid.append((i, idx, ch.get('title', '')))
+    if not valid:
         raise SystemExit('章节文件中的起始页码无法对应到任何页面')
 
     chapters = []
-    for i, (start, fallback_title) in enumerate(bounds):
-        end = bounds[i + 1][0] if i + 1 < len(bounds) else float('inf')
+    for k, (orig_i, start, fallback_title) in enumerate(valid):
+        end = valid[k + 1][1] if k + 1 < len(valid) else float('inf')
+        ch = chs[orig_i]
         seg = [it for it in items if start <= it['page_index'] < end]
-        title = fallback_title
+        title = ch.get('title_zh') or fallback_title
         if seg and seg[0]['label'] in ('doc_title', 'paragraph_title'):
-            title = seg.pop(0)['text']
+            seg.pop(0)  # 标题块已由 title_zh 用作章节标题，避免正文重复
         chapters.append({'title': title, 'body': seg})
     return chapters
 
@@ -87,7 +91,8 @@ def build_chapters_fallback(items):
 def render_chapter(ch):
     parts = [f'<h1>{html.escape(ch["title"])}</h1>']
     for it in ch['body']:
-        text = html.escape(it['text'])
+        # 注释引用标记转为 HTML 上标，与排版 PDF 的上标渲染保持一致
+        text = SUP_RE.sub(r'<sup>\1</sup>', html.escape(it['text']))
         if it['label'] == 'paragraph_title':
             parts.append(f'<h2>{text}</h2>')
         else:

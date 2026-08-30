@@ -12,7 +12,7 @@ $envRoot = 'D:\PDFTranslatorEnv'
 $venvPython = Join-Path $envRoot 'venv\Scripts\python.exe'
 $logDir = Join-Path (Get-Location) 'output\logs'
 $logFile = Join-Path $logDir '环境日志.txt'
-$deps = @('pymupdf', 'ebooklib', 'requests', 'fonttools')
+$deps = @('pymupdf', 'ebooklib', 'requests', 'fonttools', 'cu2qu')
 $mirrors = @(
     'https://pypi.org/simple',
     'https://pypi.tuna.tsinghua.edu.cn/simple',
@@ -42,7 +42,6 @@ function Find-Python {
     foreach ($cand in @('python', 'py', 'python3')) {
         $cmd = Get-Command $cand -ErrorAction SilentlyContinue
         if ($cmd) {
-            Write-Log "找到 Python 命令：$cand"
             return $cand
         }
     }
@@ -50,6 +49,9 @@ function Find-Python {
 }
 
 $pythonCmd = Find-Python
+if ($pythonCmd) {
+    Write-Log "找到 Python 命令：$pythonCmd"
+}
 if (-not $pythonCmd) {
     Write-Log '未找到 Python，需要先安装 Python。'
     if (Confirm-Yes '未找到 Python。是否使用 winget 安装 Python 3.12？') {
@@ -135,6 +137,56 @@ else {
     Write-Log '全部依赖已就绪。'
 }
 
+# OCR 识别环境（paddleocr API 客户端，独立虚拟环境，避免影响主环境依赖）
+$ocrVenvPython = Join-Path $envRoot 'ocr-venv\Scripts\python.exe'
+$ocrDeps = @('paddleocr', 'pymupdf')
+if (-not (Test-Path -LiteralPath $ocrVenvPython)) {
+    Write-Output "将创建 OCR 识别环境：$envRoot\ocr-venv"
+    & $pythonCmd -m venv (Join-Path $envRoot 'ocr-venv')
+    if ($LASTEXITCODE -ne 0) {
+        throw '创建 OCR 识别环境失败。'
+    }
+    Write-Log 'OCR 识别环境创建完成。'
+}
+
+$ocrInstalled = @()
+foreach ($dep in $ocrDeps) {
+    & $ocrVenvPython -m pip show $dep *> $null
+    if ($LASTEXITCODE -eq 0) {
+        $ocrInstalled += $dep
+    }
+}
+$ocrNeed = @($ocrDeps | Where-Object { $_ -notin $ocrInstalled })
+
+if ($ocrNeed.Count -gt 0) {
+    if (Confirm-Yes "需要安装 OCR 识别依赖：$($ocrNeed -join ', ')（官方 API 模式不安装飞桨引擎，体积约几百 MB）。是否开始安装？") {
+        foreach ($dep in $ocrNeed) {
+            $ok = $false
+            foreach ($idx in $mirrors) {
+                Write-Log "尝试从 $idx 安装 $dep（OCR 环境）..."
+                & $ocrVenvPython -m pip install --index-url $idx --disable-pip-version-check $dep
+                if ($LASTEXITCODE -eq 0) {
+                    $ok = $true
+                    Write-Log "OCR 安装成功：$dep（源：$idx）"
+                    break
+                }
+                Write-Log "OCR 安装失败：$dep（源：$idx）"
+            }
+            if (-not $ok) {
+                throw "OCR 依赖安装失败：$dep"
+            }
+        }
+    }
+    else {
+        Write-Log '用户取消 OCR 依赖安装。'
+        exit 1
+    }
+}
+else {
+    Write-Log 'OCR 识别依赖已就绪。'
+}
+New-Item -ItemType Directory -Force -Path (Join-Path $envRoot 'paddlex_cache') | Out-Null
+
 # 字体下载（思源宋体 regular 与 heavy）
 $fontDir = Join-Path $envRoot 'fonts'
 $fontNames = @('SourceHanSerifSC-Regular.otf', 'SourceHanSerifSC-Heavy.otf')
@@ -176,6 +228,7 @@ else {
 Write-Output ''
 Write-Output '环境检查完成。'
 Write-Output "Python 环境：$venvPython"
+Write-Output "OCR 识别环境：$ocrVenvPython"
 Write-Output "字体目录：$fontDir"
 Write-Output "日志文件：$logFile"
 Write-Log '环境检查完成。'

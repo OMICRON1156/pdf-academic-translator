@@ -26,7 +26,13 @@ def main():
 
     workspace = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
     results_dir = args.dir or os.path.join(workspace, 'output', 'translation')
-    result_files = sorted(glob.glob(os.path.join(results_dir, '*_result.json')))
+    cleaned = load_json(args.cleaned)
+    source = cleaned.get('source', 'book')
+    # 只合并当前书名的批次结果，与补译缺失块.py 的过滤行为一致，防止多本书结果混用
+    result_files = sorted(
+        f for f in glob.glob(os.path.join(results_dir, '*_result.json'))
+        if os.path.basename(f).startswith(source + '_p')
+    )
     if not result_files:
         raise SystemExit('没有找到翻译结果文件')
 
@@ -41,9 +47,7 @@ def main():
         for item in data.get('failures', []):
             failures.setdefault(os.path.basename(path), []).append(item)
 
-    cleaned = load_json(args.cleaned)
     pages = cleaned['pages']
-    source = cleaned.get('source', 'book')
 
     missing_all = []
     lines = []

@@ -4,8 +4,8 @@
 #
 # 用法：
 #   单批：python 翻译调用.py --batch 批次文件 --api-base 地址 --api-key Key --model 模型
-#   整批目录：python 翻译调用.py --dir 批次目录 --api-base 地址 --api-key Key --model 模型
-#   本地验证（不调用 API）：python 翻译调用.py --dir 批次目录 --dry-run
+#   整批目录：python 翻译调用.py --dir 批次目录 --api-base 地址 --api-key Key --model 模型 [--book 书名前缀]
+#   本地验证（不调用 API）：python 翻译调用.py --dir 批次目录 --dry-run [--book 书名前缀]
 
 import argparse
 import json
@@ -217,10 +217,23 @@ def persist_batch(batch_name, blocks, failures, progress_msg, units=None):
     tmp = result_path + '.tmp'
     with open(tmp, 'w', encoding='utf-8') as f:
         json.dump({'batch': batch_name, 'blocks': blocks, 'failures': failures, 'units': units or []}, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, result_path)
-    progress_path = os.path.join(OUT_DIR, f'{batch_name}_progress.jsonl')
-    with open(progress_path, 'a', encoding='utf-8') as f:
-        f.write(json.dumps({'time': time.strftime('%Y-%m-%d %H:%M:%S'), 'msg': progress_msg}, ensure_ascii=False) + '\n')
+    # OneDrive/杀毒软件可能短暂占用目标文件导致 os.replace 失败，重试几次；
+    # 仍失败则保留 tmp 文件（内含完整数据），由收尾阶段提升为正式结果。
+    replaced = False
+    for attempt in range(1, 9):
+        try:
+            os.replace(tmp, result_path)
+            replaced = True
+            break
+        except OSError as e:
+            if attempt < 8:
+                time.sleep(2 * attempt)
+            else:
+                log(f'[{batch_name}] 结果文件替换失败（保留 tmp）：{e}')
+    if replaced:
+        progress_path = os.path.join(OUT_DIR, f'{batch_name}_progress.jsonl')
+        with open(progress_path, 'a', encoding='utf-8') as f:
+            f.write(json.dumps({'time': time.strftime('%Y-%m-%d %H:%M:%S'), 'msg': progress_msg}, ensure_ascii=False) + '\n')
     return result_path
 
 
@@ -266,7 +279,6 @@ def translate_batch(batch_path, cfg, dry_run=False):
             units_payload = json.dumps([{'key': it['members'][0]['key'], 'label': it['members'][0]['label'], 'text': it['text']} for it in normal_units], ensure_ascii=False, indent=2)
             prompt = fill_prompt(
                 '翻译_普通单元.txt',
-                source_language=cfg['language'],
                 chapter_summaries=cfg['summaries'],
                 glossary=cfg['glossary'],
                 style_rules=read_prompt('翻译_语言风格.txt'),
@@ -315,7 +327,6 @@ def translate_batch(batch_path, cfg, dry_run=False):
             ], ensure_ascii=False, indent=2)
             prompt = fill_prompt(
                 '翻译_跨页单元.txt',
-                source_language=cfg['language'],
                 chapter_summaries=cfg['summaries'],
                 glossary=cfg['glossary'],
                 style_rules=read_prompt('翻译_语言风格.txt'),
@@ -340,6 +351,11 @@ def translate_batch(batch_path, cfg, dry_run=False):
                     if attempt == 1:
                         prompt += '\n\n上次输出不是合法 JSON，请只输出 JSON。'
             if ok:
+                if resp.get('finish') == 'length':
+                    failures.append('跨页单元：达到输出上限')
+                repeated = check_repetition({unit.get('unit_id'): (unit.get('full') or '') for unit in parsed.get('units', [])})
+                if repeated:
+                    failures.append('跨页单元：检测到重复输出')
                 by_id = {}
                 for unit in parsed.get('units', []):
                     by_id[unit.get('unit_id')] = unit
@@ -380,13 +396,12 @@ def translate_batch(batch_path, cfg, dry_run=False):
         print('跨页判断提示词片段：', prompt[:200].replace('\n', '|'))
     normal_prompt = fill_prompt(
         '翻译_普通单元.txt',
-        source_language=cfg['language'],
         chapter_summaries=cfg['summaries'],
         glossary=cfg['glossary'],
         style_rules=read_prompt('翻译_语言风格.txt'),
         units='[{"key":"p001_b3","label":"text","text":"..."}]',
     )
-    leftovers = [k for k in ('source_language', 'chapter_summaries', 'glossary', 'style_rules', 'units', 'boundary_pairs') if ('{' + k + '}') in normal_prompt]
+    leftovers = [k for k in ('chapter_summaries', 'glossary', 'style_rules', 'units', 'boundary_pairs') if ('{' + k + '}') in normal_prompt]
     print('普通单元提示词含风格指南：', '中文语言风格指南' in normal_prompt, '未替换占位符：', leftovers)
     return {'batch': batch_name, 'status': 'dry-run', 'blocks': blocks, 'failures': failures}
 
@@ -399,14 +414,14 @@ def main():
     parser.add_argument('--api-key', help='API Key')
     parser.add_argument('--model', help='模型名称')
     parser.add_argument('--workers', type=int, default=5, help='并发数，默认 5')
-    parser.add_argument('--max-tokens', type=int, default=8192, help='单次调用最大输出 token')
+    parser.add_argument('--max-tokens', type=int, default=32768, help='单次调用最大输出 token')
     parser.add_argument('--force-min-len', type=int, default=60, help='强制合并的最小正文字符数')
-    parser.add_argument('--language', default='（分析阶段未提供）', help='源语言，来自分析阶段')
     parser.add_argument('--summaries', default='（分析阶段未提供）', help='章节梗概文本')
     parser.add_argument('--glossary', default='（分析阶段未提供）', help='术语表文本')
-    parser.add_argument('--chapters-json', help='分析产出的章节结构 JSON（章节结构.json）')
-    parser.add_argument('--glossary-json', help='分析产出的术语表 JSON（术语表.json）')
+    parser.add_argument('--chapters-json', help='分析产出的章节结构 JSON（〔书名〕_章节结构.json）')
+    parser.add_argument('--glossary-json', help='分析产出的术语表 JSON（〔书名〕_术语表.json）')
     parser.add_argument('--dry-run', action='store_true', help='本地验证，不调用 API')
+    parser.add_argument('--book', help='书名前缀（配合 --dir 时只处理该书的批次文件）')
     args = parser.parse_args()
 
     if args.dry_run and not args.batch and not args.dir:
@@ -418,7 +433,13 @@ def main():
     if args.batch:
         batch_files = [args.batch]
     elif args.dir:
-        batch_files = sorted(os.path.join(args.dir, f) for f in os.listdir(args.dir) if f.endswith('.json'))
+        batch_files = sorted(
+            os.path.join(args.dir, f)
+            for f in os.listdir(args.dir)
+            if f.endswith('.json') and not f.endswith('_result.json')
+        )
+        if args.book:
+            batch_files = [f for f in batch_files if os.path.basename(f).startswith(args.book + '_p')]
     if not batch_files:
         raise SystemExit('没有找到批次文件')
 
@@ -440,7 +461,6 @@ def main():
         'api_key': args.api_key,
         'model': args.model,
         'max_tokens': args.max_tokens,
-        'language': args.language,
         'summaries': summaries,
         'glossary': glossary,
         'force_min_len': args.force_min_len,
@@ -466,7 +486,10 @@ def main():
         all_units.extend(r.get('units', []))
         status_key = {'ok': 'success', 'partial': 'partial'}.get(r['status'], 'failed')
         summary[status_key].append(r['batch'])
-    summary_path = os.path.join(OUT_DIR, '翻译汇总.json')
+    first_name = os.path.basename(batch_files[0])
+    m = re.match(r'^(.*)_p\d+', first_name)
+    book_base = m.group(1) if m else 'book'
+    summary_path = os.path.join(OUT_DIR, f'{book_base}_翻译汇总.json')
     with open(summary_path, 'w', encoding='utf-8') as f:
         json.dump({'summary': summary, 'blocks': all_blocks, 'units': all_units}, f, ensure_ascii=False, indent=2)
     log(f'翻译汇总：成功 {len(summary["success"])}，部分完成 {len(summary["partial"])}，失败 {len(summary["failed"])}')
