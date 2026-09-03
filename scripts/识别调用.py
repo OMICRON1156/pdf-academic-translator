@@ -16,11 +16,12 @@ import time
 from datetime import datetime
 
 # 在导入 paddleocr 之前设置缓存目录，避免写入用户主目录下的 .paddlex
-os.environ.setdefault('PADDLE_PDX_CACHE_HOME', r'D:\PDFTranslatorEnv\paddlex_cache')
+os.environ.setdefault('PADDLE_PDX_CACHE_HOME',
+                      os.path.join(tempfile.gettempdir(), 'paddlex_cache'))
 
 MODEL = 'PaddleOCR-VL-1.6'
 MAX_ATTEMPTS = 3  # 首次调用 + 自动重试两次
-DEFAULT_CHUNK_PAGES = 20
+DEFAULT_CHUNK_PAGES = 40
 WORKSPACE = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 
 
@@ -94,17 +95,25 @@ async def run_segment(client, chunk_path, options, out_path, seg_no, start, end,
     return False
 
 
-async def run_all(pdf_path, options, segments, outdir, log_path, token):
+async def run_all(pdf_path, options, segments, outdir, log_path, token, concurrency):
     from paddleocr import AsyncPaddleOCRClient
     failed = []
     seg_paths = []
     async with AsyncPaddleOCRClient(token=token, request_timeout=120, poll_timeout=900) as client:
         with tempfile.TemporaryDirectory(dir=outdir) as tmp:
-            for idx, (s, e) in enumerate(segments, 1):
-                chunk_path = os.path.join(tmp, f'chunk_{idx}.pdf')
-                out_path = os.path.join(outdir, f'{book_stem(pdf_path)}_识别原始_分段{idx:02d}.jsonl')
-                extract_chunk(pdf_path, s, e, chunk_path)
-                ok = await run_segment(client, chunk_path, options, out_path, idx, s, e, log_path, token)
+            sem = asyncio.Semaphore(concurrency)
+
+            async def run_one(idx, s, e):
+                async with sem:
+                    chunk_path = os.path.join(tmp, f'chunk_{idx}.pdf')
+                    out_path = os.path.join(outdir, f'{book_stem(pdf_path)}_识别原始_分段{idx:02d}.jsonl')
+                    extract_chunk(pdf_path, s, e, chunk_path)
+                    ok = await run_segment(client, chunk_path, options, out_path, idx, s, e, log_path, token)
+                    return idx, ok, out_path
+
+            results = await asyncio.gather(
+                *(run_one(idx, s, e) for idx, (s, e) in enumerate(segments, 1)))
+            for idx, ok, out_path in sorted(results):
                 if ok:
                     seg_paths.append(out_path)
                 else:
@@ -119,6 +128,7 @@ def main():
     parser.add_argument('--start', type=int, default=1, help='起始页（PDF 文件页码，1 起）')
     parser.add_argument('--end', type=int, default=0, help='结束页（含）；0 表示到最后一页')
     parser.add_argument('--pages', type=int, default=DEFAULT_CHUNK_PAGES, help='每段页数')
+    parser.add_argument('--concurrency', type=int, default=1, help='并发识别的段数')
     parser.add_argument('--outdir', default=os.path.join(WORKSPACE, 'output', 'raw'), help='原始 JSONL 输出目录')
     parser.add_argument('--log', default=os.path.join(WORKSPACE, 'output', 'logs', '识别日志.txt'), help='日志文件路径')
     args = parser.parse_args()
@@ -129,6 +139,8 @@ def main():
         raise SystemExit(f'未找到 PDF：{args.pdf}')
     if args.pages <= 0:
         raise SystemExit('--pages 必须为正整数（每段页数）')
+    if args.concurrency <= 0:
+        raise SystemExit('--concurrency 必须为正整数')
 
     import pymupdf
     doc = pymupdf.open(args.pdf)
@@ -164,7 +176,8 @@ def main():
 
     log_line(args.log, f'开始识别：{os.path.basename(args.pdf)}，范围页{start}-{end}，共{len(segments)}段（每段{args.pages}页），模型{MODEL}', args.token)
 
-    failed, seg_paths = asyncio.run(run_all(args.pdf, build_options(), segments, args.outdir, args.log, args.token))
+    failed, seg_paths = asyncio.run(run_all(
+        args.pdf, build_options(), segments, args.outdir, args.log, args.token, args.concurrency))
     if failed:
         raise SystemExit(f'第{failed}段识别失败（已自动重试两次），详见日志：{args.log}')
 

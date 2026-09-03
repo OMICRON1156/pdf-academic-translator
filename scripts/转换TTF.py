@@ -3,7 +3,7 @@
 # 子集化后字形渲染会乱码，因此排版前先用 cu2qu 把 CFF 轮廓转为
 # TrueType 二次曲线（glyf），生成只含译文所需字符的精简 TTF 供嵌入。
 #
-# 用法：python 转换TTF.py --src D:\PDFTranslatorEnv\fonts --out D:\PDFTranslatorEnv\fonts --text 译文.txt
+# 用法：python 转换TTF.py --src 〔思源宋体 OTF 所在目录〕 --out 〔输出目录〕 --text 译文.txt
 # 说明：输出 Regular/Heavy 两个精简 TTF；排版脚本会以相同函数按需转换。
 
 import argparse

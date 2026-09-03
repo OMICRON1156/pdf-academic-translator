@@ -11,7 +11,7 @@ import os
 def main():
     parser = argparse.ArgumentParser(description='按固定页数切分批次')
     parser.add_argument('--input', required=True, help='清理后的总 JSON')
-    parser.add_argument('--pages', type=int, default=20, help='每批页数')
+    parser.add_argument('--pages', type=int, default=40, help='每批页数')
     parser.add_argument('--range', help='页码范围，如 85-94（PDF 文件页码，1 起）；不填则全书')
     parser.add_argument('--outdir', required=True, help='批次输出目录')
     args = parser.parse_args()

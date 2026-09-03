@@ -15,6 +15,7 @@
 # - 跨页段落续接片段不缩进、不留段间距（依据翻译结果里的 units 关系）。
 
 import argparse
+from collections import Counter
 import json
 import math
 import os
@@ -30,7 +31,7 @@ from 转换TTF import convert_fonts
 WORKSPACE = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 LOG_DIR = os.path.join(WORKSPACE, 'output', 'logs')
 PDF_DIR = os.path.join(WORKSPACE, 'output', 'pdf')
-DEFAULT_FONTS_DIR = r'D:\PDFTranslatorEnv\fonts'
+DEFAULT_FONTS_DIR = os.environ.get('PDFTRANSLATOR_FONTS_DIR')
 
 BODY_SIZE = 10.5          # 基准正文字号（测量文本量与字号下限）
 BODY_MAX = 16.0           # 正文字号上限
@@ -45,6 +46,8 @@ PARA_SPACING = 0.2        # 段落间距（段前+段后合计，按行距的倍
 MIN_BODY_SIZE = 9.0       # 溢出压缩时正文最小字号
 DENSE_BLOCK_THRESHOLD = 25  # 每页块数达到该值视为密集页（字符表、索引等）
 COMPACT_LINE_SCALE = 1.15   # 密集页行距倍数
+RESCUE_LINE_SCALE = 1.0     # 溢出页紧凑救援行距倍数
+RESCUE_SIZES = [7.0, 6.0, 5.5, 5.0]  # 紧凑救援尝试字号（pt）
 DENSE_MIN_SIZE = 8.0        # 密集页压缩字号下限
 NOTE_PAD = 12.0           # 脚注区底部再留出的页码字形空间
 FILL_RATIO = 1.0          # 字号选择时基准页内容占版心的目标比例
@@ -53,11 +56,83 @@ SUP_SCALE = 0.65          # 注释引用上标字号 = 所在行字号的 65%
 SUP_RAISE = 0.35          # 注释引用上标基线抬高 = 所在行字号的 35%
 REF_SIZE = 8.0            # 参考文献固定字号（不随正文字号缩放）
 REF_LABELS = {'reference_content', 'references'}
-MISC_LABELS = {'abstract', 'toc', 'table_of_contents', 'contents'}
+MISC_LABELS = {'abstract', 'toc', 'table_of_contents', 'contents', 'content'}
 CAPTION_LABELS = {'figure_caption', 'image_caption', 'figure_title',
                   'table_caption', 'table_title', 'chart_caption', 'chart_title'}
-HEAD_FORBIDDEN = '，。、；：！？）】》〉」』〕〗〙〛”’…\uE001'  # 行首禁则（不能出现在行首，含省略号整体）
-TAIL_FORBIDDEN = '（〔［｛〈《「『“‘'                       # 行尾禁则（不能出现在行尾）
+LINE_LABELS = {'content', 'toc', 'table_of_contents', 'contents',
+               'reference_content', 'references'}
+HEAD_FORBIDDEN = '，。、；：！？）】》〉」』〕〗〙〛”’….,;:!?)]}'  # 行首禁则（不能出现在行首）
+TAIL_FORBIDDEN = '（〔［｛〈《「『“‘([{<"'                       # 行尾禁则（不能出现在行尾）
+
+FULLWIDTH_ALNUM = {}
+for i in range(10):
+    FULLWIDTH_ALNUM[0xFF10 + i] = chr(0x30 + i)   # ０-９ -> 0-9
+for i in range(26):
+    FULLWIDTH_ALNUM[0xFF21 + i] = chr(0x41 + i)   # Ａ-Ｚ -> A-Z
+    FULLWIDTH_ALNUM[0xFF41 + i] = chr(0x61 + i)   # ａ-ｚ -> a-z
+HALFWIDTH_TABLE = str.maketrans(FULLWIDTH_ALNUM)
+
+SUPERSCRIPT_DIGITS = {
+    '\u2070': '0',  # ⁰
+    '\u00B9': '1',  # ¹
+    '\u00B2': '2',  # ²
+    '\u00B3': '3',  # ³
+    '\u2074': '4',  # ⁴
+    '\u2075': '5',  # ⁵
+    '\u2076': '6',  # ⁶
+    '\u2077': '7',  # ⁷
+    '\u2078': '8',  # ⁸
+    '\u2079': '9',  # ⁹
+}
+
+
+def to_halfwidth_alnum(text):
+    """本地把全角英文字母与数字转为半角，不动中文与全角标点。"""
+    return text.translate(HALFWIDTH_TABLE)
+
+
+def normalize_unicode_superscripts(text):
+    """把 Unicode 上标数字（¹⁸、² 等）归一化为 ^{...} 标记，交给上标单元处理。
+    连续的多个上标数字合并为一个标记，例如 ¹⁸ -> ^{18}。"""
+    out = []
+    buf = []
+    for ch in text:
+        digit = SUPERSCRIPT_DIGITS.get(ch)
+        if digit is None:
+            if buf:
+                out.append('^{' + ''.join(buf) + '}')
+                buf = []
+            out.append(ch)
+        else:
+            buf.append(digit)
+    if buf:
+        out.append('^{' + ''.join(buf) + '}')
+    return ''.join(out)
+
+
+def clean_superscript_dollar_wrappers(text):
+    """清理包裹上标标记的美元符号：$ ^{18} $ -> ^{18}。
+    只处理紧邻上标标记的美元包裹，不影响正文中表示货币的 $。"""
+    # 完整包裹：$ 与 ^ 之间、} 与 $ 之间允许空格
+    text = re.sub(r'\$\s*(\^\{[^}]*\})\s*\$', r'\1', text)
+    # 只剩前导 $（如 $ ^{18} 无后随 $）
+    text = re.sub(r'\$\s*(?=\^\{[^}]*\})', '', text)
+    # 只剩后随 $（如 ^{18} $，且 $ 后不是数字或字母）
+    text = re.sub(r'(\^\{[^}]*\})\s*\$(?=\s|$)', r'\1', text)
+    return text
+
+
+def normalize_marker_content_brackets(text):
+    """去掉 ^{[11]} 这类上标标记内容两侧的数字括号，统一为 ^{11}。"""
+    return re.sub(r'\^\{[\[（(]?([0-9]{1,4})[\]）)]?\}', r'^{\1}', text)
+
+
+def convert_bracketed_annotation_numbers(text):
+    """把正文里的注释编号写法转成上标标记：〔49〕 -> ^{49}、[11] -> ^{11}。"""
+    text = normalize_marker_content_brackets(text)
+    text = re.sub('\u3014([0-9]{1,4})\u3015', r'^{\1}', text)
+    text = re.sub(r'\[([0-9]{1,4})\]', r'^{\1}', text)
+    return text
 
 
 def log(msg):
@@ -66,6 +141,18 @@ def log(msg):
     with open(os.path.join(LOG_DIR, '排版日志.txt'), 'a', encoding='utf-8') as f:
         f.write(line + '\n')
     print(line)
+
+
+_FONT_CACHE = {}
+
+
+def get_cached_font(fontfile):
+    """按字体文件路径复用 pymupdf.Font，避免测量与绘制时反复加载字体。"""
+    font = _FONT_CACHE.get(fontfile)
+    if font is None:
+        font = pymupdf.Font(fontfile=fontfile)
+        _FONT_CACHE[fontfile] = font
+    return font
 
 
 def load_json(path):
@@ -100,6 +187,299 @@ def style_for(label, body_size):
 SUP_RE = re.compile(r'\$?\^\{([^}]*)\}\$?')
 
 
+def contains_cjk(text):
+    return any(ord(ch) >= 0x2E80 for ch in text)
+
+
+def split_paragraph_text(text, label):
+    """把文本块拆成自然段；目录与参考文献类按行拆，避免把列表行误当普通段。"""
+    text = (text or '').replace('\r', '')
+    if label in LINE_LABELS:
+        parts = [line.strip() for line in text.split('\n') if line.strip()]
+    else:
+        parts = [para.strip() for para in text.split('\n') if para.strip()]
+    return parts or ['']
+
+
+def shift_crosspage_punct(blocks, units):
+    """跨页合并单元里，若后续页片段以行首禁则标点开头，把这段标点移给上一页片段，
+    保证页首与行首不出现“，”“。”等标点。"""
+    for unit in units:
+        members = unit.get('members', [])
+        prev_key = None
+        for key in members:
+            if prev_key is None:
+                prev_key = key
+                continue
+            text = blocks.get(key, '')
+            moved = ''
+            while text and text[0] in HEAD_FORBIDDEN:
+                moved += text[0]
+                text = text[1:]
+            if moved:
+                blocks[prev_key] = (blocks.get(prev_key, '') + moved)
+                blocks[key] = text
+            prev_key = key
+
+
+def wrap_plain(text, font, fontsize, width):
+    """无上标路径的换行：优先在空格处断行；开启型标点不留在行尾；
+    行首禁则标点在行满时允许悬挂到右边距，最多悬挂两个全角字符；
+    破折号与省略号作为整体不拆开。"""
+    text = text.replace('——', '\uE000').replace('……', '\uE001')
+    units = []
+    for ch in text:
+        if ch == '\uE000':
+            units.append(('w', '——'))
+        elif ch == '\uE001':
+            units.append(('w', '……'))
+        else:
+            units.append(('c', ch))
+
+    def u_width(u):
+        return font.text_length(u[1], fontsize)
+
+    lines = []
+    line = []
+    line_w = 0.0
+    last_space = -1
+    hang_max = 2.0 * fontsize + 0.5
+    eps = 0.5
+
+    def flush():
+        nonlocal line, line_w, last_space
+        if line:
+            lines.append(''.join(u[1] for u in line))
+        line = []
+        line_w = 0.0
+        last_space = -1
+
+    def begin(seq):
+        nonlocal line, line_w, last_space
+        line = []
+        for t in seq:
+            if t[1] == ' ' and not line:
+                continue
+            line.append(t)
+        line_w = sum(u_width(t) for t in line)
+        last_space = max((i for i, t in enumerate(line) if t[1] == ' '), default=-1)
+
+    i = 0
+    while i < len(units):
+        u = units[i]
+        w = u_width(u)
+        if not line:
+            if u[1] == ' ':
+                i += 1
+                continue
+            line.append(u)
+            line_w = w
+            last_space = 0 if u[1] == ' ' else -1
+            i += 1
+            continue
+        if line_w + w <= width + eps:
+            line.append(u)
+            line_w += w
+            if u[1] == ' ':
+                last_space = len(line) - 1
+            i += 1
+            continue
+
+        if last_space >= 0:
+            # 优先在空格处断行，避免拆开西文单词
+            head = line[:last_space]
+            tail = line[last_space + 1:]
+            line = []
+            line_w = 0.0
+            if head:
+                lines.append(''.join(t[1] for t in head))
+            begin(tail)
+            continue
+
+        txt = u[1]
+        if txt in TAIL_FORBIDDEN:
+            # 开启型标点不能留在行尾：换行后放到下一行行首
+            flush()
+            continue
+
+        if txt in HEAD_FORBIDDEN or u[0] == 'w':
+            # 行首禁则标点、破折号、省略号优先留在行尾，允许悬挂两个全角字符
+            if line_w + w <= width + hang_max:
+                line.append(u)
+                line_w += w
+                i += 1
+                continue
+            if txt in HEAD_FORBIDDEN and u[0] == 'c':
+                # 悬挂额度不足时，向前弹出字符（含已悬挂的整体单元）给标点腾出位置，
+                # 避免标点被挤到下一行行首
+                moved = []
+                while line and line_w + w > width + hang_max:
+                    last = line[-1]
+                    lw = u_width(last)
+                    line.pop()
+                    line_w -= lw
+                    moved.insert(0, last)
+                if line:
+                    line.append(u)
+                    line_w += w
+                    flush()
+                    begin(moved)
+                    i += 1
+                    continue
+            flush()
+            continue
+
+        flush()
+        continue
+    flush()
+    return lines
+
+
+def draw_justified_line(writer, x, y, line, size, font, wrap_width):
+    """把一行文本拉伸到 wrap_width 宽度：有空格时按词间距分配，否则按字符间距分配。
+    用 TextWriter 登记字符落点，整页收尾时一次写入 PDF。"""
+    line_width = font.text_length(line, size)
+    extra = wrap_width - line_width
+    if extra <= 0.5:
+        writer.append((x, y), line, font=font, fontsize=size)
+        return
+    if ' ' in line and len(line.split()) > 1:
+        words = line.split(' ')
+        gap = extra / (len(words) - 1)
+        for i, word in enumerate(words):
+            if word:
+                writer.append((x, y), word, font=font, fontsize=size)
+                x += font.text_length(word, size)
+            if i < len(words) - 1:
+                x += gap
+        return
+    if len(line) > 1 and contains_cjk(line):
+        gap = extra / (len(line) - 1)
+        for i, ch in enumerate(line):
+            writer.append((x, y), ch, font=font, fontsize=size)
+            x += font.text_length(ch, size)
+            if i < len(line) - 1:
+                x += gap
+        return
+    writer.append((x, y), line, font=font, fontsize=size)
+
+
+def natural_unit_width(line, size, font):
+    """计算含上标单元行的自然宽度：文本按原字号、上标按 65% 字号。"""
+    sup_size = size * SUP_SCALE
+    total = 0.0
+    buf = []
+    for u in line:
+        if u[0] == 't':
+            buf.append(u[1])
+        else:
+            if buf:
+                total += font.text_length(''.join(buf), size)
+                buf = []
+            total += font.text_length(u[1], sup_size)
+    if buf:
+        total += font.text_length(''.join(buf), size)
+    return total
+
+
+def draw_natural_unit_line(writer, x, y, line, size, font):
+    """按自然字距绘制含上标行。"""
+    sup_size = size * SUP_SCALE
+    sup_raise = size * SUP_RAISE
+    buf = []
+    for u in line:
+        if u[0] == 't':
+            buf.append(u[1])
+            continue
+        if buf:
+            s = ''.join(buf)
+            writer.append((x, y), s, font=font, fontsize=size)
+            x += font.text_length(s, size)
+            buf = []
+        writer.append((x, y - sup_raise), u[1], font=font, fontsize=sup_size)
+        x += font.text_length(u[1], sup_size)
+    if buf:
+        s = ''.join(buf)
+        writer.append((x, y), s, font=font, fontsize=size)
+
+
+def draw_justified_unit_line(writer, x, y, line, size, font, wrap_width):
+    """两端对齐绘制含上标行：空隙只加在相邻正文文字之间（或词间），
+    上标紧贴前文，不额外产生前后空隙。"""
+    sup_size = size * SUP_SCALE
+    sup_raise = size * SUP_RAISE
+    extra = wrap_width - natural_unit_width(line, size, font)
+    if extra <= 0.5:
+        draw_natural_unit_line(writer, x, y, line, size, font)
+        return
+
+    def emit_char(ch):
+        nonlocal x
+        writer.append((x, y), ch, font=font, fontsize=size)
+        x += font.text_length(ch, size)
+
+    def emit_sup(content):
+        nonlocal x
+        writer.append((x, y - sup_raise), content, font=font, fontsize=sup_size)
+        x += font.text_length(content, sup_size)
+
+    # 有空格且多于一个词时按词间距分配，与普通行的处理一致
+    plain_text = ''.join(u[1] for u in line if u[0] == 't')
+    if ' ' in plain_text and len(plain_text.split()) > 1:
+        words = []
+        cur_chars = []
+        cur_sups = []
+        for u in line:
+            if u[0] == 's':
+                cur_sups.append(u[1])
+            elif u[1] == ' ':
+                if cur_chars or cur_sups:
+                    words.append((cur_chars, cur_sups))
+                    cur_chars = []
+                    cur_sups = []
+            else:
+                cur_chars.append(u[1])
+        if cur_chars or cur_sups:
+            words.append((cur_chars, cur_sups))
+        if len(words) > 1:
+            gap = extra / (len(words) - 1)
+            for wi, (chars, sups) in enumerate(words):
+                for ch in chars:
+                    emit_char(ch)
+                for content in sups:
+                    emit_sup(content)
+                if wi < len(words) - 1:
+                    x += gap
+            return
+
+    # 无词间空格时按相邻正文文字间隙分配；上标两侧不参与加隙
+    runs = []
+    buf = []
+    for u in line:
+        if u[0] == 't':
+            buf.append(u[1])
+        else:
+            if buf:
+                runs.append(('t', ''.join(buf)))
+                buf = []
+            runs.append(('s', u[1]))
+    if buf:
+        runs.append(('t', ''.join(buf)))
+    slots = sum(max(len(text) - 1, 0) for kind, text in runs if kind == 't')
+    if slots <= 0:
+        draw_natural_unit_line(writer, x, y, line, size, font)
+        return
+    gap = extra / slots
+    for kind, text in runs:
+        if kind == 's':
+            emit_sup(text)
+            continue
+        for i, ch in enumerate(text):
+            emit_char(ch)
+            if i < len(text) - 1:
+                x += gap
+
+
 def wrap_text(text, font, fontsize, width):
     """按宽度换行，并做中文避头尾处理：行首禁则标点回溯到上一行，
     行尾禁则标点移到下一行，破折号、省略号作为整体不拆开。
@@ -107,50 +487,8 @@ def wrap_text(text, font, fontsize, width):
     # 把“——”与“……”视为整体，用私有占位符参与换行
     placeholder = {'\uE000': '——', '\uE001': '……'}
     if not SUP_RE.search(text):
-        # 无上标标记的常规路径，行为与原先完全一致
-        text = text.replace('——', '\uE000').replace('……', '\uE001')
-
-        def ch_w(ch):
-            if ch in placeholder:
-                return font.text_length(placeholder[ch], fontsize)
-            return font.text_length(ch, fontsize)
-
-        lines = []
-        cur = ''
-        cur_w = 0.0
-        last_space = -1
-        for ch in text:
-            w = ch_w(ch)
-            if cur and cur_w + w > width:
-                if last_space > 0:
-                    # 优先在空格处断行，避免拆开西文单词
-                    lines.append(cur[:last_space])
-                    cur = cur[last_space + 1:]
-                    cur_w = font.text_length(cur, fontsize) if cur else 0.0
-                    last_space = -1
-                    if ch == ' ':
-                        continue
-                else:
-                    # 行尾禁则：行尾是左括号、左引号时移到下一行行首
-                    nxt_prefix = ''
-                    if cur and cur[-1] in TAIL_FORBIDDEN:
-                        nxt_prefix = cur[-1]
-                        cur = cur[:-1]
-                    # 行首禁则：本行下一字符是禁则标点时挤到上一行行尾
-                    if cur and ch in HEAD_FORBIDDEN:
-                        cur += ch
-                        ch = ''
-                    lines.append(cur)
-                    cur = nxt_prefix
-                    cur_w = font.text_length(cur, fontsize) if cur else 0.0
-                    last_space = -1
-                    if not ch:
-                        continue
-            cur += ch
-            cur_w += w
-        if cur:
-            lines.append(cur)
-        return [line.replace('\uE000', '——').replace('\uE001', '……') for line in lines]
+        # 无上标标记的常规路径：自然段内换行，标点悬挂由 wrap_plain 处理
+        return wrap_plain(text, font, fontsize, width)
 
     # 含上标标记：先做占位符替换，再按单元（普通字符 / 上标整体）换行
     text = text.replace('——', '\uE000').replace('……', '\uE001')
@@ -166,9 +504,9 @@ def wrap_text(text, font, fontsize, width):
 
     def u_w(u):
         if u[0] == 's':
-            # 换行测量按标记原样宽度（$^{44}$），与未处理标记时完全一致，
-            # 避免上标变窄改变全书排版与全局字号；绘制时才渲染为窄上标
-            return font.text_length('$^{' + u[1] + '}$', fontsize)
+            # 上标实际以缩小字号渲染，断行按其真实宽度计算，
+            # 避免按字面标记宽度测量导致上标虚占空间、把行强制截短
+            return font.text_length(u[1], fontsize * SUP_SCALE)
         ch = u[1]
         if ch in placeholder:
             return font.text_length(placeholder[ch], fontsize)
@@ -196,6 +534,12 @@ def wrap_text(text, font, fontsize, width):
                 if cur and cur[-1][0] == 't' and cur[-1][1] in TAIL_FORBIDDEN:
                     nxt_prefix = [cur[-1]]
                     cur = cur[:-1]
+                if cur and u[0] == 's':
+                    # 上标与前一文字绑定：当前行放不下时把前一字符一起移到下一行，
+                    # 不让上标成为触发断行的独立单元
+                    if not nxt_prefix:
+                        nxt_prefix = [cur[-1]]
+                        cur = cur[:-1]
                 if cur and u[0] == 't' and u[1] in HEAD_FORBIDDEN:
                     cur.append(u)
                     u = None
@@ -215,31 +559,70 @@ def wrap_text(text, font, fontsize, width):
     ]
 
 
-def build_page_items(page, blocks, continuation_keys, body_size):
-    """按阅读顺序构建本页排版条目；脚注单独收集。"""
+def build_page_items(page, blocks, continuation_keys, body_size, continues_to_next=frozenset()):
+    """按阅读顺序构建本页排版条目；一个文本块按自然段拆成多个条目，脚注单独收集。
+    目录与参考文献类标签按行拆，行与行之间不加段落间距也不缩进。"""
     main = []
     notes = []
     dense = len(page['blocks']) >= DENSE_BLOCK_THRESHOLD
+    # 同一页内若下一个正文块以行首禁则标点开头，说明它只是上一句的延续，
+    # 先与前一正文块合并，避免段首出现“，”“？”这类标点
+    display = []
+    pending = None
     for blk in page['blocks']:
         key = block_key(page['page_index'], blk['id'])
         label = blk['label']
-        text = (blocks.get(key) or '【缺译文】').strip().replace('\n', ' ')
-        style = style_for(label, body_size)
-        if dense and label == 'text':
-            # 密集页（字符表、索引等）的普通条目紧凑排列：不缩进、无段距
-            style = dict(style, indent=False, before=0.0, after=0.0)
-        item = {
-            'key': key,
-            'label': label,
-            'text': text,
-            'style': style,
-            'continuation': key in continuation_keys and label == 'text',
-            'compact': dense,
-        }
-        if label == 'footnote':
-            notes.append(item)
+        raw_value = blocks.get(key)
+        raw_text = '' if raw_value is None else str(raw_value).strip()
+        if raw_value is None:
+            raw_text = '【缺译文】'
+        if not raw_text:
+            if pending is not None:
+                display.append(pending)
+                pending = None
+            continue
+        if label == 'text':
+            lead = raw_text.lstrip()[:1]
+            if pending is not None and lead and lead[0] in HEAD_FORBIDDEN:
+                pending[1] += raw_text
+                continue
+            if pending is not None:
+                display.append(pending)
+                pending = None
+            pending = [blk, raw_text]
         else:
-            main.append(item)
+            if pending is not None:
+                display.append(pending)
+                pending = None
+            display.append([blk, raw_text])
+    if pending is not None:
+        display.append(pending)
+
+    for blk, raw_text in display:
+        key = block_key(page['page_index'], blk['id'])
+        label = blk['label']
+        style = style_for(label, body_size)
+        compact = dense
+        if (dense and label == 'text') or label in LINE_LABELS:
+            style = dict(style, indent=False, before=0.0, after=0.0)
+            compact = True
+        paragraphs = split_paragraph_text(raw_text, label)
+        para_count = len(paragraphs)
+        for para_idx, para_text in enumerate(paragraphs):
+            item = {
+                'key': key,
+                'label': label,
+                'text': para_text,
+                'style': style,
+                'continuation': key in continuation_keys and label == 'text' and para_idx == 0,
+                'para_last': para_idx == para_count - 1,
+                'block_continues': key in continues_to_next and para_idx == para_count - 1,
+                'compact': compact,
+            }
+            if label == 'footnote':
+                notes.append(item)
+            else:
+                main.append(item)
     return main, notes
 
 
@@ -293,9 +676,12 @@ def measure_main(page_items, fonts, top, width, page_h, scale, body_size):
         text = item['text']
         if st['indent'] and not item['continuation']:
             text = '\u3000\u3000' + text
-        font = pymupdf.Font(fontfile=fontfile)
+        font = get_cached_font(fontfile)
         lines = wrap_text(text, font, size, width)
-        step = size * (COMPACT_LINE_SCALE if item.get('compact') else LINE_SCALE)
+        if item.get('rescue_compact'):
+            step = size * RESCUE_LINE_SCALE
+        else:
+            step = size * (COMPACT_LINE_SCALE if item.get('compact') else LINE_SCALE)
         baselines = []
         for line in lines:
             y += step
@@ -318,7 +704,7 @@ def measure_notes(notes, fonts, width, page_h, y_main, scale, body_size):
     # 脚注比正文小 1 个字号，与 style_for 中 footnote 的尺寸一致，随正文字号缩放
     note_size = (body_size - STEP_SIZE) * scale
     step = note_size * NOTE_LINE_SCALE
-    font = pymupdf.Font(fontfile=fonts['SourceHanSerifSC-Regular'])
+    font = get_cached_font(fonts['SourceHanSerifSC-Regular'])
     note_lines = []
     total = 0.0
     for item in notes:
@@ -348,44 +734,47 @@ def measure_notes(notes, fonts, width, page_h, y_main, scale, body_size):
     return entries, truncated
 
 
-def draw_entries(pdf_page, left, entries):
+def draw_entries(writer, left, wrap_width, entries):
     for e in entries:
-        for y, line in e['lines']:
+        font = get_cached_font(e['fontfile'])
+        total_lines = len(e['lines'])
+        for line_idx, (y, line) in enumerate(e['lines']):
             if isinstance(line, str):
-                pdf_page.insert_text((left, y), line, fontsize=e['size'],
-                                     fontname=e['fontname'], fontfile=e['fontfile'])
+                line_width = font.text_length(line, e['size'])
+                can_fill = line_width < wrap_width - 0.5
+                last_line = line_idx == total_lines - 1
+                # 段落末行与跨页段在上一页的页尾行都不强制两端对齐，
+                # 避免行内字数少时被塞入过大空隙
+                if can_fill and not last_line:
+                    has_gaps = (' ' in line and len(line.split()) > 1) or (len(line) > 1 and contains_cjk(line))
+                    if has_gaps:
+                        draw_justified_line(writer, left, y, line, e['size'], font, wrap_width)
+                    else:
+                        writer.append((left, y), line, font=font, fontsize=e['size'])
+                else:
+                    writer.append((left, y), line, font=font, fontsize=e['size'])
                 continue
-            # 含上标标记的行：普通文本按原字号绘制，标记用 65% 字号并抬高基线
-            font = pymupdf.Font(fontfile=e['fontfile'])
-            x = left
-            buf = []
-            for u in line:
-                if u[0] == 't':
-                    buf.append(u[1])
-                    continue
-                if buf:
-                    s = ''.join(buf)
-                    pdf_page.insert_text((x, y), s, fontsize=e['size'],
-                                         fontname=e['fontname'], fontfile=e['fontfile'])
-                    x += font.text_length(s, e['size'])
-                    buf = []
-                sup_size = e['size'] * SUP_SCALE
-                pdf_page.insert_text((x, y - e['size'] * SUP_RAISE), u[1], fontsize=sup_size,
-                                     fontname=e['fontname'], fontfile=e['fontfile'])
-                x += font.text_length(u[1], sup_size)
-            if buf:
-                s = ''.join(buf)
-                pdf_page.insert_text((x, y), s, fontsize=e['size'],
-                                     fontname=e['fontname'], fontfile=e['fontfile'])
+            # 含上标标记的行：普通文本按原字号绘制，标记用 65% 字号并抬高基线；
+            # 能两端对齐且不是末行时同样撑满行宽，空隙不落在上标两侧
+            natural = natural_unit_width(line, e['size'], font)
+            can_fill = natural < wrap_width - 0.5
+            last_line = line_idx == total_lines - 1
+            if can_fill and not last_line:
+                draw_justified_unit_line(writer, left, y, line, e['size'], font, wrap_width)
+            else:
+                draw_natural_unit_line(writer, left, y, line, e['size'], font)
+            continue
 
 
 def main():
     parser = argparse.ArgumentParser(description='排版：按页文本流生成同页面 PDF')
     parser.add_argument('--cleaned', required=True, help='清理后的总 JSON')
     parser.add_argument('--translations', required=True, help='翻译汇总 JSON（含 blocks、units）')
-    parser.add_argument('--fonts-dir', default=DEFAULT_FONTS_DIR, help='完整 OTF 字体目录')
+    parser.add_argument('--fonts-dir', default=DEFAULT_FONTS_DIR,
+                        help='完整 OTF 字体目录（默认取环境变量 PDFTRANSLATOR_FONTS_DIR）')
     parser.add_argument('--range', help='页码范围，如 85-94（PDF 文件页码，1 起）；不填则全部页面')
     parser.add_argument('--output', help='输出 PDF 路径')
+    parser.add_argument('--canvas', help='输出画布尺寸 宽x高（pt），如 499x709（B5）')
     args = parser.parse_args()
 
     cleaned = load_json(args.cleaned)
@@ -395,6 +784,13 @@ def main():
     pages = cleaned['pages']
     source = cleaned.get('source', 'book')
     os.makedirs(PDF_DIR, exist_ok=True)
+    shift_crosspage_punct(blocks, units)
+    for key in list(blocks):
+        value = to_halfwidth_alnum(blocks[key])
+        value = normalize_unicode_superscripts(value)
+        value = clean_superscript_dollar_wrappers(value)
+        value = convert_bracketed_annotation_numbers(value)
+        blocks[key] = value
 
     if args.range:
         try:
@@ -408,16 +804,28 @@ def main():
         pages = pages[rstart - 1:rend]
 
     continuation_keys = set()
+    justify_through_keys = set()
     for unit in units:
         members = unit.get('members', [])
         if len(members) > 1:
             continuation_keys.update(members[1:])
+            justify_through_keys.update(members[:-1])
 
-    page_w = pages[0]['size_pt'][0]
-    page_h = pages[0]['size_pt'][1]
-    margin = round(page_w * MARGIN_RATIO)
+    # 全书统一页面尺寸：按页数取页高众数，再取该高度中最宽的页作为标准画布，
+    # 避免页面大小逐页跳动
+    mode_height = Counter(p['size_pt'][1] for p in pages).most_common(1)[0][0]
+    page_w = max(p['size_pt'][0] for p in pages if abs(p['size_pt'][1] - mode_height) < 0.01)
+    page_h = mode_height
+    if args.canvas:
+        try:
+            cw, ch = args.canvas.lower().split('x')
+            page_w = float(cw)
+            page_h = float(ch)
+        except Exception:
+            raise SystemExit('--canvas 格式应为 宽x高（pt），例如 499x709')
+    margin = int(page_w * MARGIN_RATIO + 0.5)
     left = right = top = bottom = margin
-    log(f'统一版心边距：上{top} 下{bottom} 左{left} 右{right}（pt，页面宽度 {page_w}pt 的 {MARGIN_RATIO:.0%}）')
+    log(f'统一页面尺寸：{page_w}x{page_h}pt；统一版心边距：上{top} 下{bottom} 左{left} 右{right}（pt，页面宽度 {page_w}pt 的 {MARGIN_RATIO:.0%}）')
     width = page_w - left - right
 
     chars = set()
@@ -425,7 +833,10 @@ def main():
         chars.update(value or '')
     chars.update(' \u3000\u3001\u3002，。：；？！“”‘’（）·—…、0123456789ivxlcdmIVXLCDM〔〕《》【】缺译文')
     subset_dir = os.path.join(PDF_DIR, '字体子集', source)
-    fonts = convert_fonts(args.fonts_dir, subset_dir, chars)
+    fonts_dir = args.fonts_dir or os.environ.get('PDFTRANSLATOR_FONTS_DIR')
+    if not fonts_dir:
+        raise SystemExit('未指定字体目录：请用 --fonts-dir 指定，或设置环境变量 PDFTRANSLATOR_FONTS_DIR')
+    fonts = convert_fonts(fonts_dir, subset_dir, chars)
     log(f'精简 TTF：regular {os.path.getsize(fonts["SourceHanSerifSC-Regular"])} 字节，'
         f'heavy {os.path.getsize(fonts["SourceHanSerifSC-Heavy"])} 字节')
 
@@ -439,8 +850,10 @@ def main():
     truncated_pages = []
     for page in pages:
         dense = len(page['blocks']) >= DENSE_BLOCK_THRESHOLD
-        pdf_page = doc.new_page(width=page['size_pt'][0], height=page['size_pt'][1])
-        main_items, notes = build_page_items(page, blocks, continuation_keys, body_size)
+        pdf_page = doc.new_page(width=page_w, height=page_h)
+        writer = pymupdf.TextWriter(pdf_page.rect)
+        main_items, notes = build_page_items(page, blocks, continuation_keys, body_size,
+                                             continues_to_next=justify_through_keys)
         missing += sum(1 for it in main_items + notes if it['text'] == '【缺译文】')
 
         page_no = page['page_index'] + 1
@@ -463,35 +876,55 @@ def main():
         for s in scales:
             main_entries, y_main, main_trunc = measure_main(main_items, fonts, top, width, page_h, s, body_size)
             note_entries, note_trunc = measure_notes(notes, fonts, width, page_h, y_main, s, body_size)
-            if not main_trunc:
+            if not main_trunc and not note_trunc:
                 laid = True
                 used_scale = s
-                draw_entries(pdf_page, left, main_entries)
-                draw_entries(pdf_page, left, note_entries)
-                if note_trunc:
-                    log(f'警告：第 {page_no} 页脚注超出页面，已截断')
+                draw_entries(writer, left, width, main_entries)
+                draw_entries(writer, left, width, note_entries)
                 break
+        if not laid:
+            # 常规降档仍溢出时，改用紧凑救援：取消段距与缩进，行距收敛到字号，
+            # 逐档缩小直到放下；仅对确实溢出的页面生效。
+            rescue_items = []
+            for it in main_items:
+                st = dict(it['style'])
+                st.update({'indent': False, 'before': 0.0, 'after': 0.0})
+                rescue_items.append(dict(it, style=st, compact=True, rescue_compact=True))
+            for rescue_size in RESCUE_SIZES:
+                rescue_scale = rescue_size / body_size
+                main_entries, y_main, main_trunc = measure_main(
+                    rescue_items, fonts, top, width, page_h, rescue_scale, body_size)
+                note_entries, note_trunc = measure_notes(
+                    notes, fonts, width, page_h, y_main, rescue_scale, body_size)
+                if not main_trunc and not note_trunc:
+                    laid = True
+                    used_scale = rescue_scale
+                    log(f'第 {page_no} 页采用紧凑救援排布，字号降至 {rescue_size}pt')
+                    draw_entries(writer, left, width, main_entries)
+                    draw_entries(writer, left, width, note_entries)
+                    break
         if not laid:
             truncated_pages.append(page_no)
             log(f'警告：第 {page_no} 页字号降至下限 {floor_size}pt 后仍超出页面，已截断')
-            draw_entries(pdf_page, left, main_entries)
-            draw_entries(pdf_page, left, note_entries)
+            draw_entries(writer, left, width, main_entries)
+            draw_entries(writer, left, width, note_entries)
         elif used_scale < 1.0 - 1e-9:
             log(f'第 {page_no} 页内容超出页面，字号降至 {round(body_size * used_scale, 1)}pt 排布')
 
         if page_num_text:
-            font = pymupdf.Font(fontfile=fonts['SourceHanSerifSC-Regular'])
+            font = get_cached_font(fonts['SourceHanSerifSC-Regular'])
             nw = font.text_length(page_num_text, PAGE_NUM_SIZE)
-            pdf_page.insert_text(
-                ((page['size_pt'][0] - nw) / 2, page['size_pt'][1] - FOOTER_GAP),
+            writer.append(
+                ((page_w - nw) / 2, page_h - FOOTER_GAP),
                 page_num_text,
+                font=font,
                 fontsize=PAGE_NUM_SIZE,
-                fontname='shspage',
-                fontfile=fonts['SourceHanSerifSC-Regular'],
             )
 
+        writer.write_text(pdf_page)
+
     out = args.output or os.path.join(PDF_DIR, f'{source}_translated.pdf')
-    doc.save(out, garbage=4, deflate=True)
+    doc.save(out, garbage=1, deflate=True)
     doc.close()
     log(f'排版完成：{out}，页数 {len(pages)}，缺译文 {missing} 块，'
         f'截断页 {truncated_pages}，文件 {os.path.getsize(out)} 字节')

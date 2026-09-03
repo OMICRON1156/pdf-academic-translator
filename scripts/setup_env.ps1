@@ -1,18 +1,29 @@
 param(
-    [switch]$AutoConfirm = $false
+    [switch]$AutoConfirm = $false,
+    [string]$EnvRoot = ''
 )
 
 # 环境检查与安装脚本（setup_env.ps1）
-# 用途：检查 Python 与依赖，缺失时安装到默认目录 D:\PDFTranslatorEnv
+# 用途：检查 Python 与依赖，缺失时安装到用户指定的环境目录（-EnvRoot 参数或交互输入）
 # 安装前会请求用户确认（或通过 -AutoConfirm 跳过交互，确认动作由 skill 在对话中完成）；
 # 依赖安装失败时自动回退国内镜像源。
 
 $ErrorActionPreference = 'Stop'
-$envRoot = 'D:\PDFTranslatorEnv'
+if ($AutoConfirm -and -not $EnvRoot) {
+    throw '自动确认模式必须通过 -EnvRoot 指定环境安装目录。'
+}
+if (-not $EnvRoot) {
+    $EnvRoot = Read-Host '请输入环境安装目录的完整路径'
+    $EnvRoot = $EnvRoot.Trim()
+    if (-not $EnvRoot) {
+        throw '未输入环境安装目录，无法继续。'
+    }
+}
+$envRoot = $EnvRoot
 $venvPython = Join-Path $envRoot 'venv\Scripts\python.exe'
 $logDir = Join-Path (Get-Location) 'output\logs'
 $logFile = Join-Path $logDir '环境日志.txt'
-$deps = @('pymupdf', 'ebooklib', 'requests', 'fonttools', 'cu2qu')
+$deps = @('pymupdf', 'ebooklib', 'requests', 'fonttools', 'cu2qu', 'opencc-python-reimplemented')
 $mirrors = @(
     'https://pypi.org/simple',
     'https://pypi.tuna.tsinghua.edu.cn/simple',
@@ -76,7 +87,7 @@ Write-Output "检测到 Python 命令：$pythonCmd"
 & $pythonCmd --version
 
 if (-not (Test-Path -LiteralPath $envRoot)) {
-    if (-not (Confirm-Yes "将创建环境目录：$envRoot（默认位置）。是否继续？")) {
+    if (-not (Confirm-Yes "将创建环境目录：$envRoot。是否继续？")) {
         Write-Log '用户取消创建环境目录。'
         exit 1
     }

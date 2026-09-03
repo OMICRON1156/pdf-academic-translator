@@ -38,6 +38,8 @@ KEEP_LABELS = {
     # 图表标题
     'chart_caption',
     'chart_title',
+    # 竖排正文（本地转为横排简体时保留）
+    'vertical_text',
 }
 PAGE_NUMBER_LABELS = {'number'}
 DEFAULT_PAGE_SIZE = [595.0, 842.0]
@@ -55,9 +57,11 @@ def normalize_page_number(raw):
     return None
 
 
-def clean_text(text):
+def clean_text(text, converter=None):
     s = (text or '').strip()
     s = re.sub(r'^#{1,6}\s*', '', s)
+    if converter is not None:
+        s = converter.convert(s)
     return s.strip()
 
 
@@ -83,14 +87,14 @@ def read_pdf_sizes(pdf_path):
     return sizes
 
 
-def clean_page(page, page_index, page_size):
+def clean_page(page, page_index, page_size, converter=None):
     blocks = []
     printed = None
     consumed = 0
     dropped = {}
     for blk in page.get('prunedResult', {}).get('parsing_res_list', []):
         label = blk.get('block_label', '') or ''
-        text = clean_text(blk.get('block_content', ''))
+        text = clean_text(blk.get('block_content', ''), converter)
         if label in PAGE_NUMBER_LABELS:
             if printed is None:
                 printed = normalize_page_number(text)
@@ -127,6 +131,7 @@ def main():
     parser.add_argument('--pdf', help='原 PDF 路径（可选，用于读取页面尺寸）')
     parser.add_argument('--pagesize', default='595x842', help='无 PDF 时使用的页面尺寸，宽x高')
     parser.add_argument('--source', help='书名（默认取输入文件名）')
+    parser.add_argument('--simplify', action='store_true', help='OCR 繁体文本本地转简体后再保留')
     args = parser.parse_args()
 
     with open(args.input, encoding='utf-8-sig') as f:
@@ -142,6 +147,14 @@ def main():
     source = args.source or os.path.splitext(os.path.basename(args.input))[0]
     out_path = args.output or os.path.join(os.path.dirname(os.path.abspath(args.input)), source + '_cleaned.json')
 
+    converter = None
+    if args.simplify:
+        try:
+            from opencc import OpenCC
+        except ImportError:
+            raise SystemExit('未安装 opencc-python-reimplemented，无法执行繁转简')
+        converter = OpenCC('t2s')
+
     pages = []
     kept_total = {}
     dropped_total = {}
@@ -151,7 +164,7 @@ def main():
     for idx, page in enumerate(data):
         # 页数不一致时按警告继续：JSON 页数超出 PDF 的部分回退默认尺寸，不越界崩溃
         size = pdf_sizes[idx] if pdf_sizes and idx < len(pdf_sizes) else fallback_size
-        cleaned, consumed, dropped = clean_page(page, idx, size)
+        cleaned, consumed, dropped = clean_page(page, idx, size, converter)
         pages.append(cleaned)
         consumed_total += consumed
         for label, count in dropped.items():

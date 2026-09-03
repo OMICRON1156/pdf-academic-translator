@@ -12,7 +12,8 @@ from 转换TTF import convert_fonts
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--fontdir', default=r'D:\PDFTranslatorEnv\fonts', help='完整 OTF 所在目录')
+    parser.add_argument('--fontdir', default=None,
+                        help='完整 OTF 所在目录（默认取环境变量 PDFTRANSLATOR_FONTS_DIR）')
     parser.add_argument('--text', required=True, help='译文文本文件（UTF-8），用于收集字符')
     args = parser.parse_args()
 
@@ -22,7 +23,10 @@ def main():
 
     with open(args.text, encoding='utf-8') as f:
         chars = set(f.read())
-    fonts = convert_fonts(args.fontdir, tmp_dir, chars)
+    font_dir = args.fontdir or os.environ.get('PDFTRANSLATOR_FONTS_DIR')
+    if not font_dir:
+        raise SystemExit('未指定字体目录：请用 --fontdir 指定，或设置环境变量 PDFTRANSLATOR_FONTS_DIR')
+    fonts = convert_fonts(font_dir, tmp_dir, chars)
     regular = fonts['SourceHanSerifSC-Regular']
     heavy = fonts['SourceHanSerifSC-Heavy']
 

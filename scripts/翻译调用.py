@@ -183,7 +183,7 @@ def call_chat(cfg, content):
     }
     headers = {'Authorization': f"Bearer {cfg['api_key']}", 'Content-Type': 'application/json'}
     try:
-        r = requests.post(endpoint, headers=headers, json=payload, timeout=300)
+        r = requests.post(endpoint, headers=headers, json=payload, timeout=900)
     except Exception as e:
         return {'ok': False, 'error': f'请求异常：{e}'}
     if r.status_code != 200:
