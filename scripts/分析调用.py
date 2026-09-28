@@ -43,10 +43,10 @@ def call_chat(cfg, content):
     payload = {
         'model': cfg['model'],
         'messages': [{'role': 'user', 'content': content}],
-        'temperature': 0.3,
-        'max_tokens': cfg['max_tokens'],
+        **({'temperature': 0.3} if not cfg['model'].startswith('gpt-6') else {}),
+        ('max_completion_tokens' if cfg['model'].startswith('gpt-6') else 'max_tokens'): cfg['max_tokens'],
         'stream': False,
-        'thinking': {'type': 'disabled'},
+        **({'thinking': {'type': 'disabled'}} if 'api.deepseek.com' in cfg['api_base'] else {}),
         'response_format': {'type': 'json_object'},
     }
     headers = {'Authorization': f"Bearer {cfg['api_key']}", 'Content-Type': 'application/json'}
