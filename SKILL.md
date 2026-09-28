@@ -19,7 +19,7 @@ description: 将人文社科类 PDF 翻译为简体中文并输出与原书同�
 
 除上述翻译模式外，本 skill 支持“识别排版模式”（只识别不翻译），用于把中文书（常见竖排繁体扫描件）本地转为横排简体 PDF。该模式跳过 API 配置、分析、翻译与 EPUB；识别后由清理 JSON 保留 vertical_text 竖排正文，并用 --simplify 本地繁转简，再用 scripts/合并回填通用.py --until 0 生成排版回填 JSON，最后由排版脚本输出横排简体 PDF。
 
-本 skill 另支持“识别 Markdown 模式”（只识别不翻译，输出英文原文 Markdown），与识别排版模式共用识别与清理管线：识别 JSONL 经 适配JSONL.py 转换、清理JSON.py 清理后，由 scripts/重排Markdown.py 生成全书单个 Markdown——doc_title 与 paragraph_title 映射章、节两级标题；跨页段落按句法边界合并并修复断词连字符；页脚注（footnote 块）按章收集到章末注释列表，正文不插锚点，章末注与参考文献（reference_content 块）原位保留；图表标题转斜体；不输出页码锚点。该模式跳过分析、翻译、排版回填、PDF 与 EPUB，对应交互流程 S2-6/S2-7。
+本 skill 另支持“识别 Markdown 模式”（只识别不翻译，输出英文原文 Markdown），与识别排版模式共用识别与清理管线：识别 JSONL 经 适配JSONL.py 转换、清理JSON.py 清理后，由 scripts/重排Markdown.py 生成全书单个 Markdown——doc_title 与 paragraph_title 映射章、节两级标题；跨页段落按句法边界合并并修复断词连字符；页脚注（footnote 块）按章收集到章末注释列表，正文不插锚点，章末注与参考文献（reference_content 块）原位保留；图表标题转斜体；不输出页码锚点。该模式跳过分析、翻译、排版回填、PDF 与 EPUB，对应交互流程 S2-6/S2-7。当章标题被 OCR 降级（章号独立成块）、误判为页眉丢弃或书末索引需剔除时，用重排脚本的锚定选项修正章节结构：--chapter-pattern 配合 --merge-next-title（章号/章题块锚定）、--insert-chapter 页码:标题（按书内页码校准后合成章标题）、--drop-pattern（装饰块丢弃）、--stop-after-pattern / --stop-at-page（索引终止）、--title（卷首书名）；锚点依据书中章号块与印刷目录，页码偏移用已锚定章节双点校准。
 
 排版脚本默认按原书页高众数与最宽页统一画布、自动选择字号；如要指定纸张尺寸，可传 --canvas 宽x高（pt），例如 B5 为 499x709。页面尺寸不固定为 B5。排版回填 JSON 中，翻译模式用 --until N（N 为最后翻译页的 PDF 页码，之后页面使用识别原文）；识别排版模式用 --until 0（全书使用识别原文）。
 
