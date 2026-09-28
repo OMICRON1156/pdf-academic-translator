@@ -16,7 +16,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 SENTENCE_END = set('.!?\u3002\uFF01\uFF1F')
 PROMPT_DIR = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'prompts'))
-WORKSPACE = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+WORKSPACE = os.environ.get('PDFTRANSLATOR_WORKSPACE') or os.path.normpath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 LOG_DIR = os.path.join(WORKSPACE, 'output', 'logs')
 OUT_DIR = os.path.join(WORKSPACE, 'output', 'translation')
 
@@ -47,6 +48,12 @@ def fill_prompt(name, **kwargs):
     text = read_prompt(name)
     for key, value in kwargs.items():
         text = text.replace('{' + key + '}', value)
+    # 临时措施：中转接入点的模型（如 right.codes 的 gemini）无法关闭思维链，推理 token 会计入
+    # 输出上限并挤占额度。实测在提示词末尾追加硬性禁令可把推理压到 0 且不影响正文长度。
+    # 由调用方通过环境变量开启，未设置时行为与原来完全一致。
+    extra = os.environ.get('PDFTRANSLATOR_EXTRA_INSTRUCTION', '').strip()
+    if extra:
+        text += '\n\n' + extra
     return text
 
 
@@ -175,17 +182,31 @@ def call_chat(cfg, content):
     payload = {
         'model': cfg['model'],
         'messages': [{'role': 'user', 'content': content}],
-        **({'temperature': 0.3} if not cfg['model'].startswith('gpt-6') else {}),
-        ('max_completion_tokens' if cfg['model'].startswith('gpt-6') else 'max_tokens'): cfg['max_tokens'],
+        'temperature': 0.3,
+        'max_tokens': cfg['max_tokens'],
         'stream': False,
-        **({'thinking': {'type': 'disabled'}} if 'api.deepseek.com' in cfg['api_base'] else {}),
+        'thinking': {'type': 'disabled'},
         'response_format': {'type': 'json_object'},
     }
     headers = {'Authorization': f"Bearer {cfg['api_key']}", 'Content-Type': 'application/json'}
-    try:
-        r = requests.post(endpoint, headers=headers, json=payload, timeout=600)
-    except Exception as e:
-        return {'ok': False, 'error': f'请求异常：{e}'}
+    # 网络层重试：中转接入点偶发 SSL EOF／连接重置与 5xx 网关错误，本地多试几次可显著减少批次残缺
+    last_err = ''
+    for attempt in range(1, 5):
+        try:
+            r = requests.post(endpoint, headers=headers, json=payload, timeout=900)
+        except Exception as e:
+            last_err = f'请求异常：{e}'
+            if attempt < 4:
+                time.sleep(4 * attempt)
+                continue
+            return {'ok': False, 'error': f'{last_err}（已重试 {attempt} 次）'}
+        if r.status_code in (429, 500, 502, 503, 504):
+            last_err = f'HTTP {r.status_code}：{r.text[:200]}'
+            if attempt < 4:
+                time.sleep(8 * attempt)
+                continue
+            return {'ok': False, 'error': f'{last_err}（已重试 {attempt} 次）'}
+        break
     if r.status_code != 200:
         return {'ok': False, 'error': f'HTTP {r.status_code}：{r.text[:300]}'}
     try:
@@ -276,125 +297,105 @@ def translate_batch(batch_path, cfg, dry_run=False):
 
     if not dry_run:
         if normal_units:
-            all_normal_translations = {}
-            chunk_size = 24
-            for offset in range(0, len(normal_units), chunk_size):
-                normal_chunk = normal_units[offset:offset + chunk_size]
-                units_payload = json.dumps([{'key': it['members'][0]['key'], 'label': it['members'][0]['label'], 'text': it['text']} for it in normal_chunk], ensure_ascii=False, indent=2)
-                prompt = fill_prompt(
-                    '翻译_普通单元.txt',
-                    chapter_summaries=cfg['summaries'],
-                    glossary=cfg['glossary'],
-                    style_rules=read_prompt('翻译_语言风格.txt'),
-                    units=units_payload,
-                )
-                ok, trans = False, {}
-                for attempt in (1, 2):
-                    resp = call_chat(cfg, prompt)
-                    if not resp['ok']:
-                        log(f'[{batch_name}] 普通单元分组 {offset // chunk_size + 1} 调用失败：{resp["error"]}')
-                        if attempt == 2:
-                            failures.append(f'普通单元分组 {offset // chunk_size + 1}：{resp["error"]}')
-                        else:
-                            time.sleep(3)
-                        continue
-                    try:
-                        parsed = extract_json(resp['text'])
-                        trans = parsed.get('translations', {})
-                        ok = True
-                        break
-                    except Exception as e:
-                        log(f'[{batch_name}] 普通单元分组 {offset // chunk_size + 1} 结果解析失败：{e}')
-                        raw_path = os.path.join(OUT_DIR, f'{batch_name}_普通_raw_{offset // chunk_size + 1}.txt')
-                        with open(raw_path, 'w', encoding='utf-8') as rf:
-                            rf.write(resp.get('text', ''))
-                        log(f'[{batch_name}] 普通单元原始响应已保存：{raw_path}（finish={resp.get("finish")}，tokens={resp.get("tokens")}）')
-                        if attempt == 1:
-                            prompt += '\n\n上次输出不是完整的 JSON，请补全并只输出一个完整的 JSON 对象。'
-                        else:
-                            failures.append(f'普通单元分组 {offset // chunk_size + 1} 解析：{e}')
-                if ok:
-                    if resp.get('finish') == 'length':
-                        failures.append(f'普通单元分组 {offset // chunk_size + 1}：达到输出上限')
-                    all_normal_translations.update(trans)
-                    chunk_missing = [it['members'][0]['key'] for it in normal_chunk if not trans.get(it['members'][0]['key'])]
-                    if chunk_missing:
-                        failures.append(f'普通单元分组 {offset // chunk_size + 1}：缺少 {len(chunk_missing)} 个块')
-                    for it in normal_chunk:
-                        key = it['members'][0]['key']
-                        blocks[key] = trans.get(key, '')
-                    repeated = check_repetition(trans)
-                    if repeated:
-                        failures.append(f'普通单元分组 {offset // chunk_size + 1}：检测到重复输出')
-                persist_batch(batch_name, blocks, failures, f'普通单元分组 {offset // chunk_size + 1} 调用完成')
-            repeated = check_repetition(all_normal_translations)
-            if repeated:
-                failures.append('普通单元：检测到重复输出')
+            units_payload = json.dumps([{'key': it['members'][0]['key'], 'label': it['members'][0]['label'], 'text': it['text']} for it in normal_units], ensure_ascii=False, indent=2)
+            prompt = fill_prompt(
+                '翻译_普通单元.txt',
+                chapter_summaries=cfg['summaries'],
+                glossary=cfg['glossary'],
+                style_rules=read_prompt('翻译_语言风格.txt'),
+                units=units_payload,
+            )
+            ok, trans = False, {}
+            for attempt in (1, 2):
+                resp = call_chat(cfg, prompt)
+                if not resp['ok']:
+                    log(f'[{batch_name}] 普通单元翻译失败：{resp["error"]}')
+                    failures.append(f'普通单元：{resp["error"]}')
+                    break
+                try:
+                    parsed = extract_json(resp['text'])
+                    trans = parsed.get('translations', {})
+                    ok = True
+                    break
+                except Exception as e:
+                    log(f'[{batch_name}] 普通单元结果解析失败：{e}')
+                    raw_path = os.path.join(OUT_DIR, f'{batch_name}_普通_raw.txt')
+                    with open(raw_path, 'w', encoding='utf-8') as rf:
+                        rf.write(resp.get('text', ''))
+                    log(f'[{batch_name}] 普通单元原始响应已保存：{raw_path}（finish={resp.get("finish")}，tokens={resp.get("tokens")}）')
+                    if attempt == 1:
+                        prompt += '\n\n上次输出不是完整的 JSON，请补全并只输出一个完整的 JSON 对象。'
+                    else:
+                        failures.append(f'普通单元解析：{e}')
+            if ok:
+                if resp.get('finish') == 'length':
+                    failures.append('普通单元：达到输出上限')
+                repeated = check_repetition(trans)
+                if repeated:
+                    failures.append('普通单元：检测到重复输出')
+                missing = [it['members'][0]['key'] for it in normal_units if it['members'][0]['key'] not in trans]
+                if missing:
+                    failures.append(f'普通单元：缺少 {len(missing)} 个块')
+                for it in normal_units:
+                    key = it['members'][0]['key']
+                    blocks[key] = trans.get(key, '')
+            persist_batch(batch_name, blocks, failures, '普通单元调用完成')
 
         if merged_units:
-            crosspage_translations = {}
-            chunk_size = 8
-            for offset in range(0, len(merged_units), chunk_size):
-                merged_chunk = merged_units[offset:offset + chunk_size]
-                units_payload = json.dumps([
-                    {'unit_id': f'u{i}', 'members': [{'key': m['key'], 'page': m['page']} for m in it['members']], 'full_text': it['text']}
-                    for i, it in enumerate(merged_chunk)
-                ], ensure_ascii=False, indent=2)
-                prompt = fill_prompt(
-                    '翻译_跨页单元.txt',
-                    chapter_summaries=cfg['summaries'],
-                    glossary=cfg['glossary'],
-                    style_rules=read_prompt('翻译_语言风格.txt'),
-                    units=units_payload,
-                )
-                ok, parsed = False, None
-                for attempt in (1, 2):
-                    resp = call_chat(cfg, prompt)
-                    if not resp['ok']:
-                        log(f'[{batch_name}] 跨页单元分组 {offset // chunk_size + 1} 调用失败：{resp["error"]}')
-                        if attempt == 2:
-                            failures.append(f'跨页单元分组 {offset // chunk_size + 1}：{resp["error"]}')
-                        else:
-                            time.sleep(3)
+            units_payload = json.dumps([
+                {'unit_id': f'u{i}', 'members': [{'key': m['key'], 'page': m['page']} for m in it['members']], 'full_text': it['text']}
+                for i, it in enumerate(merged_units)
+            ], ensure_ascii=False, indent=2)
+            prompt = fill_prompt(
+                '翻译_跨页单元.txt',
+                chapter_summaries=cfg['summaries'],
+                glossary=cfg['glossary'],
+                style_rules=read_prompt('翻译_语言风格.txt'),
+                units=units_payload,
+            )
+            ok, parsed = False, None
+            for attempt in (1, 2):
+                resp = call_chat(cfg, prompt)
+                if not resp['ok']:
+                    failures.append(f'跨页单元：{resp["error"]}')
+                    break
+                try:
+                    parsed = extract_json(resp['text'])
+                    ok = True
+                    break
+                except Exception as e:
+                    failures.append(f'跨页单元解析（第 {attempt} 次）：{e}')
+                    raw_path = os.path.join(OUT_DIR, f'{batch_name}_跨页_raw_{attempt}.txt')
+                    with open(raw_path, 'w', encoding='utf-8') as rf:
+                        rf.write(resp.get('text', ''))
+                    log(f'[{batch_name}] 跨页单元原始响应已保存：{raw_path}（finish={resp.get("finish")}，tokens={resp.get("tokens")}）')
+                    if attempt == 1:
+                        prompt += '\n\n上次输出不是合法 JSON，请只输出 JSON。'
+            if ok:
+                if resp.get('finish') == 'length':
+                    failures.append('跨页单元：达到输出上限')
+                repeated = check_repetition({unit.get('unit_id'): (unit.get('full') or '') for unit in parsed.get('units', [])})
+                if repeated:
+                    failures.append('跨页单元：检测到重复输出')
+                by_id = {}
+                for unit in parsed.get('units', []):
+                    by_id[unit.get('unit_id')] = unit
+                for i, it in enumerate(merged_units):
+                    uid = f'u{i}'
+                    unit = by_id.get(uid)
+                    if not unit:
+                        failures.append(f'跨页单元 {uid}：模型未返回')
                         continue
-                    try:
-                        parsed = extract_json(resp['text'])
-                        ok = True
-                        break
-                    except Exception as e:
-                        log(f'[{batch_name}] 跨页单元分组 {offset // chunk_size + 1} 解析失败：{e}')
-                        raw_path = os.path.join(OUT_DIR, f'{batch_name}_跨页_raw_{offset // chunk_size + 1}.txt')
-                        with open(raw_path, 'w', encoding='utf-8') as rf:
-                            rf.write(resp.get('text', ''))
-                        log(f'[{batch_name}] 跨页单元原始响应已保存：{raw_path}（finish={resp.get("finish")}，tokens={resp.get("tokens")}）')
-                        if attempt == 1:
-                            prompt += '\n\n上次输出不是合法 JSON，请只输出一个完整 JSON 对象。'
-                        else:
-                            failures.append(f'跨页单元分组 {offset // chunk_size + 1} 解析：{e}')
-                if ok:
-                    if resp.get('finish') == 'length':
-                        failures.append(f'跨页单元分组 {offset // chunk_size + 1}：达到输出上限')
-                    by_id = {unit.get('unit_id'): unit for unit in parsed.get('units', [])}
-                    for i, it in enumerate(merged_chunk):
-                        uid = f'u{i}'
-                        unit = by_id.get(uid)
-                        if not unit or not unit.get('full'):
-                            failures.append(f'跨页单元 {offset + i}：模型未返回完整译文')
-                            continue
-                        full = unit['full']
-                        crosspage_translations[f'{offset + i}'] = full
-                        texts = [m.get('text', '') for m in it['members']]
-                        parts = split_by_ratio(full, texts)
-                        for member, part in zip(it['members'], parts):
-                            blocks[member['key']] = part
-                        units.append({'members': [m['key'] for m in it['members']]})
-                    repeated = check_repetition({f'{offset + i}': unit.get('full', '') for i, unit in enumerate(parsed.get('units', []))})
-                    if repeated:
-                        failures.append(f'跨页单元分组 {offset // chunk_size + 1}：检测到重复输出')
-                persist_batch(batch_name, blocks, failures, f'跨页单元分组 {offset // chunk_size + 1} 调用完成')
-            repeated = check_repetition(crosspage_translations)
-            if repeated:
-                failures.append('跨页单元：检测到重复输出')
+                    units.append({'members': [m['key'] for m in it['members']]})
+                    full = unit.get('full', '')
+                    if not full:
+                        failures.append(f'跨页单元 {uid}：完整译文为空')
+                        continue
+                    texts = [m.get('text', '') for m in it['members']]
+                    parts = split_by_ratio(full, texts)
+                    for member, part in zip(it['members'], parts):
+                        blocks[member['key']] = part
+            persist_batch(batch_name, blocks, failures, '跨页单元调用完成')
 
         expected = [m['key'] for it in items for m in it['members']]
         missing = [k for k in expected if not blocks.get(k)]

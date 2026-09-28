@@ -12,7 +12,8 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import 翻译调用 as tr
 
-WORKSPACE = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+WORKSPACE = os.environ.get('PDFTRANSLATOR_WORKSPACE') or os.path.normpath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 OUT_DIR = os.path.join(WORKSPACE, 'output', 'translation')
 LOG_DIR = os.path.join(WORKSPACE, 'output', 'logs')
 

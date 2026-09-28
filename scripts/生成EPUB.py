@@ -11,7 +11,8 @@ import uuid
 
 from ebooklib import epub
 
-WORKSPACE = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+WORKSPACE = os.environ.get('PDFTRANSLATOR_WORKSPACE') or os.path.normpath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 EPUB_DIR = os.path.join(WORKSPACE, 'output', 'epub')
 SUP_RE = re.compile(r'\$?\^\{([^}]*)\}\$?')
 

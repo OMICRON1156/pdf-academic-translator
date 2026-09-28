@@ -10,8 +10,9 @@ import time
 
 import requests
 
-WORKSPACE = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
-PROMPT_DIR = os.path.join(WORKSPACE, 'prompts')
+WORKSPACE = os.environ.get('PDFTRANSLATOR_WORKSPACE') or os.path.normpath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+PROMPT_DIR = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'prompts'))
 ANALYSIS_DIR = os.path.join(WORKSPACE, 'output', 'analysis')
 LOG_DIR = os.path.join(WORKSPACE, 'output', 'logs')
 
@@ -33,6 +34,12 @@ def fill_prompt(name, **kwargs):
     text = read_prompt(name)
     for key, value in kwargs.items():
         text = text.replace('{' + key + '}', value)
+    # 临时措施：中转接入点的模型（如 right.codes 的 gemini）无法关闭思维链，推理 token 会计入
+    # 输出上限并挤占额度。实测在提示词末尾追加硬性禁令可把推理压到 0 且不影响正文长度。
+    # 由调用方通过环境变量开启，未设置时行为与原来完全一致。
+    extra = os.environ.get('PDFTRANSLATOR_EXTRA_INSTRUCTION', '').strip()
+    if extra:
+        text += '\n\n' + extra
     return text
 
 
@@ -43,10 +50,10 @@ def call_chat(cfg, content):
     payload = {
         'model': cfg['model'],
         'messages': [{'role': 'user', 'content': content}],
-        **({'temperature': 0.3} if not cfg['model'].startswith('gpt-6') else {}),
-        ('max_completion_tokens' if cfg['model'].startswith('gpt-6') else 'max_tokens'): cfg['max_tokens'],
+        'temperature': 0.3,
+        'max_tokens': cfg['max_tokens'],
         'stream': False,
-        **({'thinking': {'type': 'disabled'}} if 'api.deepseek.com' in cfg['api_base'] else {}),
+        'thinking': {'type': 'disabled'},
         'response_format': {'type': 'json_object'},
     }
     headers = {'Authorization': f"Bearer {cfg['api_key']}", 'Content-Type': 'application/json'}
@@ -168,7 +175,10 @@ def main():
         log('开始第二次分析调用（术语表）')
         prompt2 = fill_prompt('分析_术语表.txt', full_text=full_text)
         glossary_cfg = dict(cfg)
-        glossary_cfg['max_tokens'] = 8192  # 术语表输出上限 8192，避免模型超长重复循环；截断由本地提取去重兜底
+        glossary_cfg['max_tokens'] = max(8192, cfg['max_tokens'])
+        # 默认仍是 8192（避免模型超长重复循环，截断由本地提取去重兜底）；若调用方显式提高了
+        # --max-tokens，则沿用该上限——带思维链的模型会把推理 token 计入上限，8192 会被推理吃光、
+        # 正文为空，此时必须给推理留出空间。
         parsed2 = None
         last_raw = ''
         for attempt in (1, 2):
