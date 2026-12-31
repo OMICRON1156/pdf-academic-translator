@@ -1,19 +1,23 @@
-# Python
+# Python & virtualenvs
+.venv/
 __pycache__/
-*.pyc
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+dist/
+build/
 
-# 运行产物（分析、清理、翻译、排版、日志）
+# Local runtime artifacts & secrets (should live outside plugin dir, guarded here too)
 output/
-
-# 环境与密钥
-.env
-*.env
-
-# 本地临时文件
-*.tmp
+workspace/
+secrets.yaml
+secrets.local.yaml
+*.local.yaml
 *.log
 
-# 内部开发文档（不上传）
-需求文档.md
-开发计划.md
-prompts/调优记录.md
+# OS & editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="PDF Academic Translator">
+  <defs>
+    <linearGradient id="bgGrad" x1="12" y1="12" x2="116" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E3A5F"/>
+      <stop offset="100%" stop-color="#0F62FE"/>
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="68" y1="54" x2="110" y2="108" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+  </defs>
+  <!-- 10% inset margin baked in for clean center-crop rendering -->
+  <rect x="13" y="13" width="102" height="102" rx="22" fill="url(#bgGrad)"/>
+  <!-- Open academic book left/right pages -->
+  <path d="M31 39 C31 35.7 33.7 33 37 33 H60 C62.2 33 64 34.8 64 37 V88 C64 85.8 62.2 84 60 84 H37 C33.7 84 31 81.3 31 78 Z" fill="#FFFFFF" fill-opacity="0.96"/>
+  <path d="M97 39 C97 35.7 94.3 33 91 33 H68 C65.8 33 64 34.8 64 37 V88 C64 85.8 65.8 84 68 84 H91 C94.3 84 97 81.3 97 78 Z" fill="#E6F0FF"/>
+  <!-- Left page Latin glyph "A" -->
+  <text x="47.5" y="67" text-anchor="middle" font-family="Georgia, 'Times New Roman', serif" font-size="24" font-weight="700" fill="#1E3A5F">A</text>
+  <rect x="38" y="73" width="19" height="3" rx="1.5" fill="#94A3B8"/>
+  <!-- Right page Chinese glyph "译" -->
+  <text x="80.5" y="66" text-anchor="middle" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Serif SC', sans-serif" font-size="22" font-weight="700" fill="#0F62FE">译</text>
+  <rect x="71" y="73" width="19" height="3" rx="1.5" fill="#60A5FA"/>
+  <!-- Bidirectional translation badge -->
+  <circle cx="94" cy="92" r="15" fill="url(#accentGrad)" stroke="#FFFFFF" stroke-width="3"/>
+  <path d="M87 90 H99 M96 86 L100 90 L96 94 M101 95 H89 M92 91 L88 95 L92 99" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+</svg>

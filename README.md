@@ -1,72 +1,76 @@
-# 📖 PDF 学术翻译 Skill
+# 📖 PDF Academic Translator v2.0（Antigravity 插件）
 
-面向人文社科 PDF：外文原书可整本翻译成简体中文，中文竖排繁体书也可以只识别不翻译、本地转成横排简体。页数不变、跨页不断气、术语不串味，输出与原书同页面的 PDF，翻译模式另有按章组织的 EPUB。
+面向人文社科 PDF 的原生 **Antigravity (AGY) 插件**：**彻底移除外部翻译大模型 API Key**，直接调用 Antigravity 内置 `run_workflow` 子代理并发完成全书分析、跨页合并与中文翻译；支持输出与原书同页面的中文 PDF、按章组织且带**双向章末脚注**的 EPUB 以及校对稿 Markdown，也支持将中文竖排繁体扫描书本地转横排简体 PDF。
 
-本项目由一名自认为没有任何编程基础的开发者折腾出来，全程靠超级无敌的 DeepSeek 帮衬，属于“俺寻思能跑”的范畴。面向同样没有编程基础的你，所有需要动手的环节都有 Harness 带着你做。
+---
 
-## 它能做什么
+## v2.0 核心升级亮点
 
-给它一本外文人文社科 PDF（扫描版、数字版都行，源语言它自己认，认错了算它的），它依次：
+- **免外部翻译 API Key**：全书分析（章节结构、每章梗概、术语表）与并发翻译全部交给 Antigravity `run_workflow` 子代理（默认 `pro` 做全书分析，`"Gemini Helium (Low)"` 做批量翻译；均可在 `config.yaml` 自定义），JSON Schema 强约束结构化返回，子代理只读不写盘、本地校验原子落盘。
+- **全书级跨页合并 + 字符预算动态切批**：先在全书范围内判定相邻页跨页段落并合并，再按原文字符数动态装箱切批，彻底消除旧版每 40 页边界截断跨页句以及密集页爆输出上限的问题。
+- **参考文献本地直通**：`reference_content` / `references` 本地旁路原样保留，不消耗任何模型 Token，杜绝书目幻觉或删改。
+- **轻量化纯 HTTP PaddleOCR 客户端**：基于 `httpx` 直连官方 `/api/v2/ocr/jobs` 异步接口，移除几百 MB 的 `paddleocr` SDK 与独立 `ocr-venv`；支持外置多令牌轮转冷却与分段级永久断点续传；原生支持直接导入 `unSCAN`、PaddleOCR 网页版或 API 导出的 JSON/JSONL，并支持干净数字版 PDF 可选本地直提。
+- **排版与交付增强**：
+  - 跨页译文采用保护 `^{12}` 上标、引号与专名的安全比例切分；
+  - EPUB 不再丢弃脚注，按章归拢为章末注释并支持正文上标与注释双向跳转；
+  - 局部页码翻译支持将任意范围外的原书原页无损拼回同一份 PDF，页数与原书完全一致；
+  - 中间缓存、配置、秘钥与字体全部外置到 `~/.pdf-academic-translator/`，最终成品默认直接写入原 PDF 同目录，插件目录严格只读。
 
-- 自动识别：你提供 AI Studio 访问令牌，本地自动切分并调用 PaddleOCR 官方 API 识别（PaddleOCR-VL-1.6，每段默认 40 页），识别结果直接落盘清理。不在本地部署模型、不烧显卡，省下的电费请自己喝奶茶。网页版 PaddleOCR 留作回退；需要提速时可用 --concurrency 并发识别多个分段。
-- 全书分析：先通读所选范围，整出章节结构、每章梗概和全文术语表。
-- 连贯翻译：跨页段落先合并成完整逻辑段再翻译，绝不切成两半各译各的；译文再按原文各页篇幅比例本地回填，页间文本量和原文严格对账。
-- 同页排版：按原书页码重建页面，正文、标题、摘要、脚注、参考文献各穿各的衣服，中文标点避头尾、行尾标点可挂出右边距，段落末行与跨页页尾行靠左；全角英文数字本地转半角；Unicode 上标、$ ^{...} $、〔数字〕等写法统一成小号上标；字号由版心和文本量自动算，页面默认统一为原书众数尺寸，可用 --canvas 指定纸张（例如 B5 499x709），不固定为 B5。参考文献保留原文，因为把书目也译了的人真的查不到原书。
-- 双格式输出：与原书同页面的 PDF，加上按章组织的 EPUB。
+---
 
-还可以只做识别不翻译：对中文竖排繁体扫描件，识别后本地把 vertical_text 正文转成横排简体（依赖 opencc-python-reimplemented），按 --canvas 指定或默认统一页面尺寸输出横排简体 PDF，不调用翻译 API、不生成 EPUB。
+## 安装与配置
 
-你还可以指定 PDF 页码范围（默认全书），想翻哪里翻哪里，妈妈再也不用担心我的学习。
+### 1. 准备运行环境（推荐使用 `uv`）
 
-## 如何安装使用
+```bash
+git clone https://github.com/OMICRON1156/pdf-academic-translator.git
+cd pdf-academic-translator
+uv sync
+```
 
-把本项目文件夹扔进 Codex 的 skills 目录，然后在 Codex 对话框里说一句“调用 PDF 翻译 skill”，按提示操作：
+### 2. 在 Antigravity 中挂载插件
 
-1. 粘贴原 PDF 文件的路径。
-2. 提供 AI Studio 访问令牌（获取指引见 prompts/交互流程.md），之后自动识别整本 PDF。
-3. 提供 OpenAI 兼容 API 的地址与 Key，从列出的可用模型里回复一个序号选模型。
-4. 确认页码范围（默认全书）与每批页数（默认 40 页），再选“逐步”或“自动”模式：逐步模式每一步由你确认，自动模式我自动跑完全程并自我校验；若只要横排简体不翻译，直接说明“只识别不翻译”即可走识别排版模式。
+方式 A：直接放入全局插件目录 `~/.gemini/config/plugins/pdf-academic-translator/`。  
+方式 B：在 `~/.gemini/config/plugins.json` 中指向你的源码仓库父目录并加入 `include_only`：
 
-你不需要会装任何东西，开发者自己也不会装，但 Codex 会。遇到任何不对劲，直接向 Codex 提问。
+```json
+{
+  "entries": [
+    {
+      "path": "/path/to/your/workspace",
+      "include_only": ["pdf-academic-translator"]
+    }
+  ]
+}
+```
 
-## 它解决了什么很多翻译工具假装看不见的问题
+### 3. 初始化外置配置、字体与 PaddleOCR 令牌（可选）
 
-很多 PDF 翻译工具把 PDF 按页切碎，逐页丢给大模型：上半截翻译成一句话，下半截翻译成另一句话，最后拼起来考一考读者的前额叶。
+```bash
+# 初始化 ~/.pdf-academic-translator/，自动探测思源宋体（缺失时可加 --download-fonts 一键下载）
+uv run pdf-translator init --download-fonts
 
-本 skill 的做法：
+# 如需处理扫描版 PDF，将百度 AI Studio 访问令牌写入本地 secrets.yaml（支持多个令牌轮转）
+uv run pdf-translator init --set-tokens YOUR_TOKEN_1 YOUR_TOKEN_2
 
-- 跨页段落整段翻译，本地按原文各页篇幅比例回填，页间不脱节，也不头重脚轻。
-- 翻译前先出术语表，第 300 页的专名不会在第 3 页译完之后当场变脸。
-- 排版按阅读顺序重排成纯文本流，中文译文比外文短，也不会在页面上留下大片空白。
-- 中文排版符合母语者习惯：标点避头尾、1.5 倍行距、首行缩进、长句拆短句、意译优先。
+# 零额度测试令牌连通性
+uv run pdf-translator ocr test-tokens
+```
 
-## But at what cost
+> 百度 AI Studio 访问令牌获取地址：`https://aistudio.baidu.com/account/accessToken`。若你直接导入 `unSCAN` / 网页版 OCR JSON 或处理原生数字 PDF，可跳过令牌配置。
 
-天下没有免费的上下文。跨页不断气、术语不串味，token 自然花得多，所以本 skill 处处省 token：页码标记本地插入、参考文献本地保留原文、切分合并全部本地完成，能省一点是一点。
+---
 
-## 关于 OCR 和公式：没有，别找了
+## 在 Antigravity 中使用
 
-上一版 README 曾经信誓旦旦地写过：开源 OCR 的准确率比不过商用软件，扫描版请先拿去 Acrobat、ABBYY 伺候一遍再喂给 skill。
-结果被开源大模型在线打脸：网页版 PaddleOCR 又快又准，扫描版直接传上去就完事，识别结果下载下来就能用，那些商用软件现在安安静静躺在硬盘里吃灰。
+直接向 Antigravity 发送自然语言指令即可：
 
-所以本 skill 的 OCR 方案就是：官方 API 自动干活，你提供访问令牌就行，本地不装飞桨、不烧显卡。扫描版和数字版都可以，识别质量看 PaddleOCR 的心情。网页版 PaddleOCR 保留为回退通道，官方接口临时不可用时按指引手动上传下载。
+- **外文学术翻译**：「帮我翻译 `D:\Books\demo.pdf`，先试翻第 1–50 页，生成同页中文 PDF 和带脚注的 EPUB」
+- **复用已有 OCR**：「用 `D:\Downloads\book.json` 搭配原书 `D:\Books\book.pdf` 直接分析并翻译全书」
+- **中文竖排繁体转横排简体**：「把这本竖排繁体中文扫描书转成横排简体并重新排版为 PDF」
 
-本 skill 不保留图片、表格和公式。如果需要在 PDF 里保留公式，请找其他专用工具，别为难一个翻译 skill。如果开发者哪天正式攻克了两位数加减法，会考虑适配公式识别功能。
-（公式识别功能在 PaddleOCR 网页端开启能力就行，可以自己 vibe 一个小工具实现公式排版。）
+---
 
-## 为什么只适配了 Codex
+## 开源许可
 
-因为开发者只会给 Codex 写 skill，不会写插件，不会写接口。要是别的软件里碰巧也能用，那真是恭喜！
-
-## 未来开发方向
-
-- 支持本地部署的大模型翻译。
-- 增加更多可选的排版样式。
-## 关于开发者
-
-开发者没有编程基础，全靠和 DeepSeek 反复拉扯，把流程从“提取 PDF”一路折腾到“整本翻译加排版回填”。
-遇到 bug 别开 Issue，开了也是白开，开发者会当场怀疑人生。
-
-## License
-
-WTFPL（Do What The Fuck You Want To Public License），版权人 Lynxneedsnoreason，许可证全文见 LICENSE 文件。内置思源宋体（Source Han Serif SC）遵循 SIL OFL 1.1 开源许可。
+本项目采用 **WTFPL** 许可证，详见 [LICENSE](LICENSE)。排版默认使用的思源宋体（Source Han Serif SC）遵循 **SIL OFL 1.1** 开源许可。

@@ -1,0 +1,17 @@
+{
+  "name": "pdf-academic-translator",
+  "displayName": "PDF 学术翻译与重排版",
+  "version": "2.0.0",
+  "description": "面向人文社科 PDF 的 Antigravity 插件：免外部翻译 API Key，基于内置子代理并发翻译外文专著并生成同页 PDF、含双向脚注 EPUB 与校对稿；亦支持中文竖排繁体扫描书本地转横排简体 PDF。",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "OMICRON1156",
+    "url": "https://github.com/OMICRON1156"
+  },
+  "repository": "https://github.com/OMICRON1156/pdf-academic-translator",
+  "suggestedPrompts": [
+    "帮我翻译这本外文人文社科 PDF，生成同页中文 PDF 和带脚注的 EPUB",
+    "把这本竖排繁体中文扫描书转成横排简体并重新排版为 PDF",
+    "用我已有的 unSCAN 或 PaddleOCR 识别 JSON 直接开始分析和翻译第 10-80 页"
+  ]
+}
